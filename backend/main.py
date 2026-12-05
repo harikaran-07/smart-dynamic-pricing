@@ -7,8 +7,9 @@ Deployable on Render (see render.yaml). No API keys or secrets required.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import os
-import uuid
+import threading
 
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field
 import dataset as ds
 import pipeline as pl
 import pricing as pr
+from store import DatasetStore, estimate_df_bytes
 
 def _json_safe(row: dict) -> dict:
     out = {}
@@ -33,12 +35,34 @@ def _json_safe(row: dict) -> dict:
 
 _STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dashboard"))
 
+# in-memory dataset store with TTL + LRU/size eviction
+STORE = DatasetStore()
+_STOP_CLEANUP = threading.Event()
+
+
+def _cleanup_loop() -> None:
+    while not _STOP_CLEANUP.wait(60.0):
+        STORE.purge_expired()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _STOP_CLEANUP.clear()
+    t = threading.Thread(target=_cleanup_loop, name="store-cleanup", daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        _STOP_CLEANUP.set()
+
+
 app = FastAPI(
     title="Smart Dynamic Pricing API",
     version="1.0.0",
     description="Dataset profiling with quality scoring, real ML regression pipeline "
                 "(Linear / Random Forest / Gradient Boosting / XGBoost) with cross-validation "
                 "and rule-constrained dynamic price recommendations.",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -47,9 +71,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# in-memory dataset store (single instance per Render worker is fine for a demo)
-STORE: dict[str, dict] = {}
 
 
 class TrainRequest(BaseModel):
@@ -128,13 +149,24 @@ async def upload_dataset(file: UploadFile = File(...)):
     except ds.DatasetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    dataset_id = uuid.uuid4().hex[:12]
     profile = ds.profile(df)
     profile["filename"] = filename
     profile["pricing_columns"] = pr.detect_columns(df)
-    STORE[dataset_id] = {"df": df, "profile": profile, "filename": filename}
+    dataset_id = STORE.put({
+        "df": df,
+        "profile": profile,
+        "filename": filename,
+        "bytes": estimate_df_bytes(df),
+    })
     profile["dataset_id"] = dataset_id
     return profile
+
+
+@app.delete("/api/dataset/{dataset_id}")
+def delete_dataset(dataset_id: str):
+    if not STORE.delete(dataset_id):
+        raise HTTPException(status_code=404, detail="Dataset not found.")
+    return {"status": "deleted", "dataset_id": dataset_id}
 
 
 @app.post("/api/pipeline/train")

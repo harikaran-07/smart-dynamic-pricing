@@ -605,6 +605,15 @@
     computeIfNeeded();
   }
 
+  function reset() {
+    state.source = "";
+    state.meta = null;
+    state.normalized = null;
+    state.missing = null;
+    state.analytics = null;
+    state._customers = null;
+  }
+
   function refreshModel() {
     state.analytics = null;
     computeIfNeeded();
@@ -663,6 +672,7 @@
     rows: function () { computeIfNeeded(); return state.normalized; },
     report: function () { computeIfNeeded(); return datasetReport(state.normalized); },
     applyUpload: applyUpload,
+    reset: reset,
     refreshModel: refreshModel,
     toCSV: toCSV,
     download: download,

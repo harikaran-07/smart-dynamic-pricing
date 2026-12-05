@@ -199,11 +199,17 @@
     var bk = backend();
     if (!bk) return;
     var portWrap = host.querySelector("#ml-up-portfolio-wrap");
-    fetch((window.API_BASE || "") + "/api/pricing/portfolio?dataset_id=" + encodeURIComponent(bk.datasetId), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dataset_id: bk.datasetId, objective: "revenue", top: 10 }),
-    }).then(function (r) { return r.json(); }).then(function (port) {
+    var req = (window.PricingApi && window.PricingApi.api)
+      ? window.PricingApi.api("/api/pricing/portfolio?dataset_id=" + encodeURIComponent(bk.datasetId), {
+          dataset_id: bk.datasetId, objective: "revenue", top: 10
+        })
+      : fetch((window.API_BASE || "") + "/api/pricing/portfolio?dataset_id=" + encodeURIComponent(bk.datasetId), {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dataset_id: bk.datasetId, objective: "revenue", top: 10 }),
+        }).then(function (r) { return r.json(); });
+    req.then(function (port) {
       if (portWrap) {
         if (!port.items || !port.items.length) {
           portWrap.innerHTML = "<h4>Price Recommendations: top products needing price changes</h4>" +

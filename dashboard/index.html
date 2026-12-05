@@ -269,6 +269,8 @@
       aria-label="Exchange rate: rupees per US dollar" title="Exchange rate (1 USD = ? INR)"
       style="display:none;width:96px"/>
     <span id="ds-badge" style="display:none" class="pill ok"></span>
+    <button id="delete-data" class="btn-secondary btn-sm" type="button" style="display:none"
+      title="Delete your uploaded dataset from the server and browser">Delete my data</button>
     <button id="data-source" class="btn-secondary btn-sm" type="button"
       title="Upload a CSV dataset">&#8593; Upload Dataset</button>
     <span id="health" class="pill">connecting</span>
@@ -367,13 +369,14 @@ const fmt = (n, d) => (n == null || isNaN(n) ? "—" :
 const money = (n, d) => (window.PricingData ? window.PricingData.fmtMoney(n, d) : "$" + fmt(n));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/* ---------- API access with readable errors ---------- */
-async function api(path, body, timeoutMs) {
+/* ---------- API access with readable errors + 404 auto-restore ---------- */
+async function api(path, body, timeoutMs, _retried) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs || 20000);
   try {
     const res = await fetch((window.API_BASE || "") + path, {
       method: body ? "POST" : "GET",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
       signal: ctrl.signal,
@@ -381,13 +384,27 @@ async function api(path, body, timeoutMs) {
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+    if (res.status === 404 && !_retried && window.PricingUI && window.PricingUI.restoreDataset &&
+        /^\/api\/(pricing|pipeline|rl-price|dataset)/.test(path)) {
+      clearTimeout(timer);
+      const newId = await window.PricingUI.restoreDataset();
+      if (newId) {
+        const nextBody = body && typeof body === "object" && "dataset_id" in body
+          ? Object.assign({}, body, { dataset_id: newId })
+          : body;
+        const nextPath = path.replace(/([?&]dataset_id=)[^&]+/, "$1" + encodeURIComponent(newId));
+        return api(nextPath, nextBody, timeoutMs, true);
+      }
+    }
     if (!res.ok) {
       const detail = data && data.detail
         ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
         : (res.status === 502 || res.status === 503
           ? "The server is starting up. Wait a few seconds and try again."
           : "Request failed (" + res.status + " " + (res.statusText || "") + ").");
-      throw new Error(detail);
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
     }
     return data;
   } catch (err) {

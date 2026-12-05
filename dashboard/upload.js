@@ -317,11 +317,128 @@
     }, 30);
   }
 
+  /* ---------- local CSV cache (IndexedDB + memory fallback) ---------- */
+  var _memCsv = null;
+  var _restorePromise = null;
+
+  function _openDb() {
+    return new Promise(function (resolve, reject) {
+      if (typeof indexedDB === "undefined") { reject(new Error("no indexedDB")); return; }
+      var req = indexedDB.open("smart-pricing-db", 1);
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains("datasets")) db.createObjectStore("datasets");
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error("db error")); };
+    });
+  }
+
+  function saveCachedCsv(csvText, fileName) {
+    _memCsv = { csvText: csvText, fileName: fileName || "dataset.csv" };
+    return _openDb().then(function (db) {
+      return new Promise(function (resolve) {
+        var tx = db.transaction("datasets", "readwrite");
+        tx.objectStore("datasets").put(_memCsv, "current");
+        tx.oncomplete = function () { db.close(); resolve(); };
+        tx.onerror = function () { db.close(); resolve(); };
+      });
+    }).catch(function () {});
+  }
+
+  function loadCachedCsv() {
+    if (_memCsv && _memCsv.csvText) return Promise.resolve(_memCsv);
+    return _openDb().then(function (db) {
+      return new Promise(function (resolve) {
+        var tx = db.transaction("datasets", "readonly");
+        var req = tx.objectStore("datasets").get("current");
+        req.onsuccess = function () {
+          db.close();
+          if (req.result && req.result.csvText) { _memCsv = req.result; resolve(req.result); }
+          else resolve(null);
+        };
+        req.onerror = function () { db.close(); resolve(null); };
+      });
+    }).catch(function () { return null; });
+  }
+
+  function clearCachedCsv() {
+    _memCsv = null;
+    return _openDb().then(function (db) {
+      return new Promise(function (resolve) {
+        var tx = db.transaction("datasets", "readwrite");
+        tx.objectStore("datasets").delete("current");
+        tx.oncomplete = function () { db.close(); resolve(); };
+        tx.onerror = function () { db.close(); resolve(); };
+      });
+    }).catch(function () {});
+  }
+
+  function restoreDataset() {
+    if (_restorePromise) return _restorePromise;
+    _restorePromise = loadCachedCsv().then(function (cached) {
+      if (!cached || !cached.csvText) return null;
+      toast("Restoring your data...", "Re-syncing your uploaded CSV with the server.", "warn");
+      var fd = new FormData();
+      fd.append("file", new Blob(["\uFEFF" + cached.csvText], { type: "text/csv" }),
+        (cached.fileName || "dataset.csv").replace(/\.(xlsx|xls)$/i, ".csv"));
+      return fetch((window.API_BASE || "") + "/api/dataset/upload", {
+        method: "POST",
+        credentials: "same-origin",
+        body: fd,
+      }).then(function (r) {
+        return r.json().then(function (j) {
+          if (!r.ok) throw new Error(j.detail || r.statusText);
+          return j;
+        });
+      }).then(function (profile) {
+        if (!root.PricingBackend) root.PricingBackend = {};
+        root.PricingBackend.profile = profile;
+        root.PricingBackend.datasetId = profile.dataset_id;
+        root.PricingBackend.fileName = cached.fileName || profile.filename;
+        root.PricingBackend.offline = false;
+        return profile.dataset_id;
+      }).catch(function () {
+        return null;
+      });
+    }).finally(function () {
+      _restorePromise = null;
+    });
+    return _restorePromise;
+  }
+
+  function deleteMyData() {
+    var bk = root.PricingBackend;
+    var id = bk && bk.datasetId;
+    var req = id
+      ? fetch((window.API_BASE || "") + "/api/dataset/" + encodeURIComponent(id), {
+          method: "DELETE",
+          credentials: "same-origin",
+        }).catch(function () {})
+      : Promise.resolve();
+    return req.then(function () {
+      return clearCachedCsv();
+    }).then(function () {
+      root.PricingBackend = null;
+      state.applied = false;
+      state.fileName = "";
+      if (P && P.reset) P.reset();
+      setDataSourceUI("none", "");
+      ["rl-out", "neg-out"].forEach(function (elId) {
+        var el = document.getElementById(elId);
+        if (el) { el.className = "empty"; el.textContent = "Upload a dataset first."; }
+      });
+      refreshEverything(null);
+      toast("Data deleted", "Your dataset has been removed from the server and browser.", "ok");
+    });
+  }
+
   /* POST the dataset, train the models, and surface the structured results. */
   function uploadToBackend(csvText) {
+    saveCachedCsv(csvText, state.fileName);
     var fd = new FormData();
     fd.append("file", new Blob(["\uFEFF" + csvText], { type: "text/csv" }), state.fileName.replace(/\.(xlsx|xls)$/i, ".csv"));
-    fetch((window.API_BASE || "") + "/api/dataset/upload", { method: "POST", body: fd })
+    fetch((window.API_BASE || "") + "/api/dataset/upload", { method: "POST", credentials: "same-origin", body: fd })
       .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return j; }); })
       .then(function (profile) {
         setStackLabel("Backend profiling complete \u2014 training models\u2026");
@@ -391,8 +508,11 @@
     var badge = document.getElementById("ds-badge");
     if (badge) {
       badge.classList.toggle("show", kind === "upload");
+      badge.style.display = kind === "upload" ? "inline-flex" : "none";
       if (kind === "upload") badge.textContent = "● " + fileName;
     }
+    var delBtn = document.getElementById("delete-data");
+    if (delBtn) delBtn.style.display = kind === "upload" ? "" : "none";
   }
 
   /* ---------- boot ---------- */
@@ -405,12 +525,16 @@
 
     var btn = document.getElementById("data-source");
     if (btn) btn.onclick = openModal;
+    var delBtn = document.getElementById("delete-data");
+    if (delBtn) delBtn.onclick = deleteMyData;
   }
 
   root.PricingUI = {
     boot: boot, toast: toast, spinner: spinner,
     openModal: openModal, closeModal: closeModal,
     setDataSourceUI: setDataSourceUI, refreshEverything: refreshEverything,
+    restoreDataset: restoreDataset, deleteMyData: deleteMyData,
+    saveCachedCsv: saveCachedCsv, loadCachedCsv: loadCachedCsv, clearCachedCsv: clearCachedCsv,
     onReset: null,
   };
 })(typeof window !== "undefined" ? window : globalThis);
