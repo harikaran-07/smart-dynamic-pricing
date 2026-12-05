@@ -42,6 +42,9 @@ MAX_FEATURES = 40
 USE_LOG_TARGET = True
 USE_STACKING = False
 MAX_TRAIN_ROWS = 5000
+LARGE_DATASET_ROWS = 10_000
+LARGE_FEATURE_COUNT = 30
+HEAVY_MODELS = {"Random Forest", "Gradient Boosting"}
 
 
 class PipelineError(ValueError):
@@ -331,7 +334,19 @@ def run_pipeline(df: pd.DataFrame, target: str, features=None) -> dict:
         y_train_t = y_train
         inv = lambda a: a
 
-    models = _build_models()
+    all_models = _build_models()
+    is_large = len(df) > LARGE_DATASET_ROWS or len(feature_names) > LARGE_FEATURE_COUNT
+    models = []
+    skipped_models = []
+    for name, model in all_models:
+        if is_large and name in HEAVY_MODELS:
+            reason = (
+                f"Skipped on large dataset ({len(df):,} rows, {len(feature_names)} features) "
+                "to stay within free-tier memory and latency limits."
+            )
+            skipped_models.append({"name": name, "reason": reason})
+            continue
+        models.append((name, model))
     results = []
 
     for name, model in models:
@@ -460,6 +475,7 @@ def run_pipeline(df: pd.DataFrame, target: str, features=None) -> dict:
             "log_target": bool(use_log),
         },
         "models": results,
+        "skipped_models": skipped_models,
         "random_split": {
             "r2": best_row["r2"],
             "mae": best_row["mae"],

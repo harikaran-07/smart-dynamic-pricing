@@ -8,9 +8,11 @@ Deployable on Render (see render.yaml). No API keys or secrets required.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
 
@@ -47,6 +49,48 @@ _STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "das
 # in-memory dataset store with TTL + LRU/size eviction
 STORE = DatasetStore()
 _STOP_CLEANUP = threading.Event()
+_TRAIN_LOCK = threading.Lock()
+TRAIN_TIMEOUT_SECONDS = 120.0
+_START_TIME = time.monotonic()
+
+
+def _detect_version() -> str:
+    commit = os.environ.get("RENDER_GIT_COMMIT", "").strip()
+    if commit:
+        return commit[:7]
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=os.path.dirname(__file__),
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return out.decode().strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+_VERSION = _detect_version()
+
+
+def _memory_mb() -> float:
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            pages = int(fh.read().split()[1])
+        return round(pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 2)
+    except Exception:
+        pass
+    try:
+        import resource  # type: ignore[import-not-found]
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(rss / 1024.0, 2)
+    except Exception:
+        pass
+    try:
+        import psutil  # type: ignore[import-not-found]
+        return round(psutil.Process().memory_info().rss / (1024 * 1024), 2)
+    except Exception:
+        return 0.0
 
 
 def _cleanup_loop() -> None:
@@ -234,6 +278,10 @@ def health():
     return {
         "status": "ok",
         "service": "smart-pricing-api",
+        "version": _VERSION,
+        "uptime_seconds": round(time.monotonic() - _START_TIME, 1),
+        "datasets_held": len(STORE),
+        "memory_mb": _memory_mb(),
         "models_ready": True,
         "pricing_mode": "dataset",
         "ml": {
@@ -312,17 +360,32 @@ def delete_dataset(dataset_id: str, request: Request):
 
 
 @app.post("/api/pipeline/train")
-def train(req: TrainRequest, request: Request):
+async def train(req: TrainRequest, request: Request):
     df, rec = _get_df(req.dataset_id, request)
+    if not _TRAIN_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="Training is busy, try again in a minute.",
+        )
     try:
-        result = pl.run_pipeline(df, req.target, req.features)
+        result = await asyncio.wait_for(
+            asyncio.to_thread(pl.run_pipeline, df, req.target, req.features),
+            timeout=TRAIN_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Model training timed out after 120 seconds. Try a smaller dataset.",
+        ) from exc
     except pl.PipelineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover
         raise HTTPException(
             status_code=500,
-            detail="Model training failed: " + str(exc)[:200],
+            detail="Model training failed.",
         ) from exc
+    finally:
+        _TRAIN_LOCK.release()
     result["dataset"]["filename"] = rec["filename"]
     result["dataset"]["pricing_columns"] = pr.detect_columns(df)
     return result

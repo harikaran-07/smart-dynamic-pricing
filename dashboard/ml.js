@@ -178,6 +178,10 @@
       "</div>" +
       '<div class="ml-grid2">' +
       '<div class="ml-col"><h4>Model comparison</h4><div class="ml-compare">' + uploadCompareTable(tr.models, tr.best.name) + "</div>" +
+      (tr.skipped_models && tr.skipped_models.length
+        ? '<p class="ml-empty" style="margin-top:8px">Skipped for speed: ' +
+          tr.skipped_models.map(function (s) { return esc(s.name); }).join(", ") + ".</p>"
+        : "") +
       "<div class='ml-chartbox'><canvas id='ml-up-compare'></canvas></div></div>" +
       '<div class="ml-col"><h4>Feature importances</h4><div class="ml-chartbox"><canvas id="ml-up-imp"></canvas></div></div>' +
       "</div>" +
