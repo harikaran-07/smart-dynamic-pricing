@@ -80,10 +80,11 @@ def _generate_clean(seed: int, n_days: int, sigma: float):
     return pd.DataFrame(rows), truth
 
 
-def _run_clean_eval(n_days: int, sigma: float, seed_base: int = 100):
+def _run_clean_eval(n_days: int, sigma: float, seed_base: int = 100, prices_independent: bool = True):
     profit_captured = []
     price_errors = []
     ci_covered = []
+    levels = []
 
     for rep in range(4):  # 4 x 5 = 20 products per (n_days, sigma) cell
         df, truth = _generate_clean(seed_base + rep, n_days, sigma)
@@ -91,9 +92,11 @@ def _run_clean_eval(n_days: int, sigma: float, seed_base: int = 100):
         for pid, tr in truth.items():
             sub = df[df["product_id"] == pid]
             row = pr._recent_row(sub, cols)
-            rec = pr.recommend(df, cols, row, objective="profit")
+            rec = pr.recommend(df, cols, row, objective="profit",
+                               prices_independent=prices_independent)
             if not rec.get("supports_optimization"):
                 continue
+            levels.append(rec["reliability"]["level"])
             cur_p = rec["current"]["price"]
             rec_p = rec["optimal"]["price"]
             opt_p = _true_optimal_price(tr["elasticity"], tr["cost"], cur_p)
@@ -112,22 +115,28 @@ def _run_clean_eval(n_days: int, sigma: float, seed_base: int = 100):
         "mean_profit_captured": float(np.mean(profit_captured)) if profit_captured else 0.0,
         "median_price_error": float(np.median(price_errors)) if price_errors else 1.0,
         "ci_coverage": float(np.mean(ci_covered)) if ci_covered else 0.0,
+        "high_count": sum(1 for lv in levels if lv == "High"),
         "n": len(profit_captured),
     }
 
 
 def test_montecarlo_clean_365_thresholds():
-    # Evaluate all 6 grid cells (sigma x size) and assert clean 365-day thresholds
+    # Evaluate all 6 grid cells (sigma x size) with prices_independent=True
     summary = {}
     for n_days in (60, 365):
         for sigma in (0.05, 0.15, 0.35):
-            summary[(n_days, sigma)] = _run_clean_eval(n_days, sigma, seed_base=100 + n_days)
+            summary[(n_days, sigma)] = _run_clean_eval(n_days, sigma, seed_base=100 + n_days, prices_independent=True)
 
     clean = summary[(365, 0.05)]
-    print(f"\nClean 365d (sigma=0.05): {clean}")
+    print(f"\nClean 365d (sigma=0.05, trusted): {clean}")
     assert clean["mean_profit_captured"] >= 0.99, clean
     assert clean["median_price_error"] <= 0.02, clean
     assert 0.90 <= clean["ci_coverage"] <= 1.00, clean
+    assert clean["high_count"] > 0, clean
+
+    # Without checkbox (prices_independent=False), capped at Medium (0 High)
+    untrusted = _run_clean_eval(365, 0.05, seed_base=100 + 365, prices_independent=False)
+    assert untrusted["high_count"] == 0, untrusted
 
 
 def test_montecarlo_confounded_never_high():

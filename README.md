@@ -101,10 +101,15 @@ The response contains `demand_model` (elasticity, standard error, 95% CI, p-valu
 - Objective defaults to **profit** when a cost column exists; revenue is available and
   reports the profit change, warning when profit falls.
 - Prices never exceed +20% of the current price and never fall below cost.
-- Reliability refuses optimization when `n < 30` or price CV `< 5%`, rates `Low` when
-  `R² < 0.10`, `n < 60`, 95% CI includes 0 or half-width `> 0.6`, or confounding is detected
-  (prices raised when demand was already high); **High** requires `R² ≥ 0.30`, `n ≥ 150`,
-  CI half-width `≤ 0.35`, no confounding, and elasticity ∈ `[−3, −0.3]`.
+- Reliability is split into **Precision** (data/fit: refuses `n < 30` or price CV `< 5%`,
+  rates `Low` when `R² < 0.10`, `n < 60`, 95% CI half-width `> 0.6`, or confounding is detected;
+  `High` precision requires `R² ≥ 0.30`, `n ≥ 150`, CI half-width `≤ 0.35`, and elasticity ∈ `[−3, −0.3]`)
+  and **Trust** (`Verified` only if an `experiment`/`ab_group` column varies within the product
+  or the user confirms price changes were set on a schedule/test rather than in reaction to demand).
+  Without Trust, overall reliability is capped at **Medium** and price moves are capped at **±10%**.
+- Pooled fallback (`similar products` / `all products`) is used **only** when a product has
+  `< 30` rows (never when a product's own fit is refused for positive elasticity or low variation),
+  is capped at **Low** reliability and **±10%** moves, and is excluded from headline portfolio totals.
 - Duplicates are dropped before fitting; a date column becomes month, day-of-week,
   is-weekend and sin/cos day-of-year features, and a chronological split is reported
   alongside the random split.

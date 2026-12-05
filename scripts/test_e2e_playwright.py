@@ -56,18 +56,31 @@ def run_viewport(pw, base_url: str, width: int, height: int) -> None:
     page.goto(base_url, wait_until="domcontentloaded")
     page.wait_for_function("() => document.getElementById('health').textContent.includes('Connected')", timeout=15000)
 
-    # Upload test_pricing_data.csv
+    # Upload test_pricing_data.csv (verify checkbox is present and OFF by default)
     page.click("#data-source")
     page.set_input_files("#px-file", str(CSV_PATH))
     page.wait_for_function("() => !document.getElementById('px-apply').disabled", timeout=15000)
+    assert not page.is_checked("#px-independent"), "upload trust checkbox must be OFF by default"
     page.click("#px-apply")
     page.wait_for_function("() => window.PricingBackend && window.PricingBackend.datasetId && window.PricingBackend.train", timeout=90000)
 
-    # Navigate to Predict page and check all 5 products' prices
+    # Navigate to Predict page and verify checkbox OFF -> Medium, Precision/Trust, What this assumes
     page.click('a[data-page="predict"]')
     page.wait_for_selector("#pp-content .pp-table tbody tr", timeout=20000)
+    page.wait_for_selector("#pp-content .hero", timeout=20000)
+    assert not page.is_checked("#pp-independent"), "predict trust checkbox must be OFF by default"
     rows_text = page.locator("#pp-content .pp-table tbody tr").all_inner_texts()
     assert len(rows_text) >= 5, f"Expected 5 products in table, got {len(rows_text)}"
+    predict_text = page.locator("#pp-content").inner_text()
+    assert "Precision:" in predict_text and "Trust:" in predict_text
+    assert "What this assumes" in predict_text
+
+    # Tick checkbox -> High labels appear
+    page.check("#pp-independent")
+    page.wait_for_function("() => document.querySelector('#pp-content') && document.querySelector('#pp-content').innerText.includes('Verified')", timeout=20000)
+    # Untick checkbox -> back to Unverified/Medium
+    page.uncheck("#pp-independent")
+    page.wait_for_function("() => document.querySelector('#pp-content') && document.querySelector('#pp-content').innerText.includes('Unverified')", timeout=20000)
 
     # Switch currency to INR and back to USD
     page.select_option("#currency-sel", "INR")
@@ -81,12 +94,14 @@ def run_viewport(pw, base_url: str, width: int, height: int) -> None:
     assert "Price Recommendations" in heading, heading
     page.wait_for_selector("#portfolio-root .pp-table tbody tr", timeout=15000)
 
-    # Download CSV from Predict page
+    # Download CSV from Predict page and verify new columns + no formula injection
     page.click('a[data-page="predict"]')
     with page.expect_download(timeout=10000) as dl_info:
         page.click("#pp-export")
     dl = dl_info.value
     assert dl.suggested_filename.endswith(".csv"), dl.suggested_filename
+    csv_header = Path(dl.path()).read_text(encoding="utf-8-sig").splitlines()[0]
+    assert "estimate_source" in csv_header and "precision" in csv_header and "trust" in csv_header, csv_header
 
     # Delete data
     page.click("#delete-data")

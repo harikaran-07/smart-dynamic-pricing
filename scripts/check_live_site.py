@@ -182,11 +182,20 @@ def main() -> int:
             "date": rows[pid]["date"],
         }
         try:
+            body_untrusted = request(base, "/api/pricing/recommend",
+                                     {"dataset_id": dataset_id, "objective": "profit",
+                                      "prices_independent": False, "row": row})
             body = request(base, "/api/pricing/recommend",
-                           {"dataset_id": dataset_id, "objective": "profit", "row": row})
+                           {"dataset_id": dataset_id, "objective": "profit",
+                            "prices_independent": True, "row": row})
         except Exception as exc:  # noqa: BLE001
             ok(False, f"{pid}: recommend failed: {exc}")
             continue
+        if pid != "P001":
+            ok(body_untrusted["reliability"]["level"] == "Medium",
+               f"{pid} without checkbox is Medium (got {body_untrusted['reliability']['level']})")
+            ok(body["reliability"]["level"] == "High",
+               f"{pid} with checkbox is High (got {body['reliability']['level']})")
         dm = body["demand_model"]
         est = dm["elasticity"]
         price = body["optimal"]["price"]

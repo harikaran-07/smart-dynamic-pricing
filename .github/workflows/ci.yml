@@ -20,7 +20,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r backend/requirements.txt pytest httpx
       - name: Run pytest suites
-        run: python -m pytest tests/test_backend_pricing.py tests/test_security_and_store.py tests/test_accuracy_montecarlo.py -q
+        run: python -m pytest tests/test_backend_pricing.py tests/test_security_and_store.py tests/test_accuracy_montecarlo.py tests/test_confounding_subtle.py tests/test_trust_and_pooled.py -q
       - name: Run Node dashboard tests
         run: |
           node scripts/test_engine.js

@@ -1,5 +1,17 @@
 # Changelog
 
+### Added (Reliability & Pooled Honesty)
+- **Precision vs. Trust**: Split reliability into **Precision** and **Trust** (`Verified` via an
+  `experiment` / `ab_group` column or the `"set on a schedule or in a test"` checkbox, default
+  OFF). Without Trust, overall reliability is capped at **Medium** and price moves are capped at
+  **±10%** with a `"What this assumes"` panel on the recommendation page.
+- **Honest pooled fallback**: Pooled/category models are now used only when a product has
+  `< 30` rows (never when its own elasticity is positive/near-zero or flat), are capped at **Low**
+  reliability and **±10%** moves, include `estimate_source` in the table, CSV export, and detail
+  banner, and are excluded from headline portfolio totals.
+- **Tests**: Added `tests/test_confounding_subtle.py` and `tests/test_trust_and_pooled.py`, plus
+  Playwright and live checks for Trust/Precision, pooled banners, and CSV export columns.
+
 ## 2026-12-05 — production hardening, honest reliability, and stateless resilience
 
 ### Added
