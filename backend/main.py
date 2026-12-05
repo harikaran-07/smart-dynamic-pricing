@@ -90,7 +90,33 @@ def _memory_mb() -> float:
         import psutil  # type: ignore[import-not-found]
         return round(psutil.Process().memory_info().rss / (1024 * 1024), 2)
     except Exception:
-        return 0.0
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        h = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+            return round(pmc.WorkingSetSize / (1024 * 1024), 2)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _cleanup_loop() -> None:
@@ -341,11 +367,14 @@ async def upload_dataset(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     profile = ds.profile(df)
+    cols = pr.detect_columns(df)
     profile["filename"] = filename
-    profile["pricing_columns"] = pr.detect_columns(df)
+    profile["pricing_columns"] = cols
     dataset_id = STORE.put({
         "df": df,
+        "dedup_df": df.drop_duplicates(),
         "profile": profile,
+        "cols": cols,
         "filename": filename,
         "bytes": estimate_df_bytes(df),
         "session_id": getattr(request.state, "session_id", None),
@@ -402,9 +431,10 @@ async def train(req: TrainRequest, request: Request):
 @app.post("/api/pricing/recommend")
 def recommend(req: PricingRequest, request: Request):
     df, rec = _get_df(req.dataset_id, request)
-    cols = pr.detect_columns(df)
+    cols = rec.get("cols") or pr.detect_columns(df)
+    target_df = rec.get("dedup_df") if rec.get("dedup_df") is not None else df
     try:
-        result = pr.recommend(df, cols, req.row, objective=req.objective)
+        result = pr.recommend(target_df, cols, req.row, objective=req.objective)
     except pr.PricingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     result["currency"] = "USD"  # display currency is handled by the frontend

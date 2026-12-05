@@ -617,16 +617,16 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
         lo = hi
 
     prices = np.linspace(lo, hi, CANDIDATE_STEPS)
+    demands = np.clip(np.exp(model.intercept) * (prices ** model.elasticity), 0.0, model.ceiling)
+    if cur_inv and cur_inv > 0:
+        demands = np.minimum(demands, float(cur_inv))
+    revenues = prices * demands
     candidates = []
-    for p in prices:
-        d = demand_at(model, float(p))
-        if cur_inv and cur_inv > 0:
-            d = min(d, float(cur_inv))
-        revenue = p * d
+    for p, d, rev in zip(prices, demands, revenues):
         cand = {
             "price": round(float(p), 2),
             "estimated_demand": round(float(d), 3),
-            "estimated_revenue": round(float(revenue), 2),
+            "estimated_revenue": round(float(rev), 2),
         }
         if has_cost:
             cand["estimated_profit"] = round(float((p - cur_cost) * d), 2)
