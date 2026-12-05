@@ -129,11 +129,19 @@ app.add_middleware(
 _MAX_UPLOAD_BODY = ds.MAX_BYTES + 1024 * 1024  # 10 MB CSV + multipart overhead
 _MAX_JSON_BODY = 2 * 1024 * 1024               # 2 MB for JSON API calls
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, "").strip() or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
 _RATE_RULES = {
-    "/api/dataset/upload": ("upload", 10, 3600),
-    "/api/pipeline/train": ("train", 5, 3600),
-    "/api/pricing/recommend": ("pricing", 120, 60),
-    "/api/pricing/portfolio": ("pricing", 120, 60),
+    "/api/dataset/upload": ("upload", _env_int("RATE_LIMIT_UPLOAD", 10), 3600),
+    "/api/pipeline/train": ("train", _env_int("RATE_LIMIT_TRAIN", 5), 3600),
+    "/api/pricing/recommend": ("pricing", _env_int("RATE_LIMIT_PRICING", 120), 60),
+    "/api/pricing/portfolio": ("pricing", _env_int("RATE_LIMIT_PRICING", 120), 60),
 }
 
 

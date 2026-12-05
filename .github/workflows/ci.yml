@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements.txt pytest httpx
+      - name: Run pytest suites
+        run: python -m pytest tests/test_backend_pricing.py tests/test_security_and_store.py tests/test_accuracy_montecarlo.py -q
+      - name: Run Node dashboard tests
+        run: |
+          node scripts/test_engine.js
+          node scripts/test_dashboard_boot.js
+          node scripts/test_auto_restore.js

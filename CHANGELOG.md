@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-05 — production hardening, honest reliability, and stateless resilience
+
+### Added
+- **Stateless resilience & lifecycle**: `DatasetStore` with configurable inactivity TTL (2 h),
+  dataset count cap (20), memory cap (150 MB), oldest-first eviction, background cleanup,
+  unguessable `secrets.token_urlsafe(16)` IDs, `DELETE /api/dataset/{id}`, browser IndexedDB
+  auto-restore on `404`, and a **Delete my data** button.
+- **Privacy & abuse protection**: `HttpOnly`, `SameSite=Lax` session isolation, optional
+  `APP_ACCESS_KEY` gate, `ALLOWED_ORIGINS` CORS, sliding-window IP rate limits (`429` +
+  `Retry-After`), security headers (CSP, `X-Content-Type-Options`, `Referrer-Policy`,
+  `X-Frame-Options`), pre-read body-size limits (`413`), strict CSV validation, CSV formula-injection
+  escaping on export, structured logging without payload leaks, and a footer Privacy notice.
+- **Honest reliability gates**: `n < 30` and price CV `< 5%` refused; `n < 60` or CI half-width
+  `> 0.6` rated `Low`; confounding check (price vs demand residual & unadjusted/adjusted divergence)
+  forces `Low` with warning; `High` requires `n >= 150` and CI half-width `<= 0.35`.
+- **Cold starts & observability**: `render.yaml` moved to repo root, `.github/workflows/keep-warm.yml`
+  every 10 minutes, single-flight training lock (`503`) with 120 s timeout, large-dataset heavy-model
+  skipping, and `/api/health` returning `version`, `uptime_seconds`, `datasets_held`, and `memory_mb`.
+- **Tests & CI**: `tests/test_security_and_store.py`, `tests/test_accuracy_montecarlo.py`,
+  `scripts/test_auto_restore.js`, `scripts/test_e2e_playwright.py`, `scripts/load_test.py`,
+  and `.github/workflows/ci.yml`.
+
 ## 2026-11-14 — dataset-only pricing, real backend features, warm-sand redesign
 
 ### Removed

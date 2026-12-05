@@ -15,8 +15,8 @@ by the backend** — there is no in-browser pricing model and no fabricated outp
 - **Predict** — 5-step flow (Upload → Profile → Train → Price → Results). The
   recommendations table, chart, CSV export and product detail all come from the backend;
   the detail panel shows the candidate curve, binding rules and a ±10% sensitivity table.
-- **Portfolio** — every product ranked by the size of the recommended change, with the
-  current price taken as the median of the last 14 days.
+- **Price Recommendations** — every product ranked by the size of the recommended change,
+  with the current price taken as the median of the last 14 days.
 - **Decision tools** — a real tabular Q-learning agent and a multi-round negotiation
   simulation, both run on the backend against the fitted demand curve. Both are labelled
   as simulations.
@@ -74,6 +74,7 @@ until the API answers (Render free instances take 35–60 s to wake).
 | --- | --- | --- |
 | GET | `/api/health` | readiness probe used by the dashboard gate |
 | POST | `/api/dataset/upload` | parse a CSV, score quality, suggest the target |
+| DELETE | `/api/dataset/{id}` | delete your dataset from server memory |
 | POST | `/api/pipeline/train` | train/compare models, random and time-split R² |
 | POST | `/api/pricing/recommend` | demand model, optimal price, rules, sensitivity |
 | POST | `/api/pricing/portfolio` | per-product recommendations |
@@ -100,20 +101,54 @@ The response contains `demand_model` (elasticity, standard error, 95% CI, p-valu
 - Objective defaults to **profit** when a cost column exists; revenue is available and
   reports the profit change, warning when profit falls.
 - Prices never exceed +20% of the current price and never fall below cost.
-- Reliability is **Low** when R² < 0.10, the elasticity CI includes 0, or n < 30;
-  **High** only when R² ≥ 0.30, n ≥ 150, the CI excludes 0 and elasticity ∈ [−3, −0.3].
+- Reliability refuses optimization when `n < 30` or price CV `< 5%`, rates `Low` when
+  `R² < 0.10`, `n < 60`, 95% CI includes 0 or half-width `> 0.6`, or confounding is detected
+  (prices raised when demand was already high); **High** requires `R² ≥ 0.30`, `n ≥ 150`,
+  CI half-width `≤ 0.35`, no confounding, and elasticity ∈ `[−3, −0.3]`.
 - Duplicates are dropped before fitting; a date column becomes month, day-of-week,
   is-weekend and sin/cos day-of-year features, and a chronological split is reported
   alongside the random split.
 
+## Privacy, Retention & Limits
+
+- **Session isolation**: each browser receives an opaque `HttpOnly`, `SameSite=Lax` session cookie;
+  datasets can only be read, trained on, or deleted by the session that uploaded them.
+- **Retention**: uploaded datasets are stored in server memory only, expire after **2 hours** of
+  inactivity (`DATASET_TTL_SECONDS`), and are capped at **20 datasets** / **150 MB** with
+  oldest-first eviction.
+- **Auto-restore**: the browser caches your uploaded CSV in IndexedDB and silently re-uploads it
+  if the free server restarts (`404` -> `"Restoring your data..."`). Click **Delete my data** in
+  the header at any time to wipe both server and browser copies.
+- **Rate limits & size caps**: 10 MB CSV max (enforced before reading the full body),
+  10 uploads/hr/IP, 5 training runs/hr/IP, 120 recommend/portfolio calls/min/IP, 1 concurrent
+  training job (120 s timeout). Exported CSVs escape leading `=`, `+`, `-`, `@` to prevent
+  spreadsheet formula injection.
+- **Logging**: only request ID, route, status, duration, and error type are logged — never file
+  contents or row values.
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATASET_TTL_SECONDS` | `7200` | Inactivity TTL (seconds) before dataset eviction |
+| `MAX_DATASETS` | `20` | Maximum datasets held in server memory |
+| `MAX_STORE_BYTES` | `157286400` | Maximum total DataFrame memory (150 MB) |
+| `APP_ACCESS_KEY` | *(unset)* | Optional access code required for `/api/*` (except `/api/health`) |
+| `ALLOWED_ORIGINS` | `https://smart-dynamic-pricing.onrender.com` | Comma-separated CORS origins |
+| `RATE_LIMIT_UPLOAD` | `10` | Uploads allowed per hour per IP |
+| `RATE_LIMIT_TRAIN` | `5` | Training jobs allowed per hour per IP |
+| `RATE_LIMIT_PRICING` | `120` | Recommend/portfolio requests allowed per minute per IP |
+
 ## Tests
 
 ```bash
-python -m pytest tests/test_backend_pricing.py -q
+python -m pytest tests/test_backend_pricing.py tests/test_security_and_store.py tests/test_accuracy_montecarlo.py -q
 node scripts/test_engine.js
 node scripts/test_dashboard_boot.js
+node scripts/test_auto_restore.js
+python scripts/test_e2e_playwright.py
+python scripts/load_test.py --users 20 --duration 120
 python scripts/check_live_site.py --base http://127.0.0.1:8000
-python scripts/screenshots.py            # needs `python -m playwright install chromium`
 ```
 
 `scripts/check_live_site.py` is tolerance-based: it regenerates the fixture expectations
@@ -123,8 +158,11 @@ deployed service, e.g. `--base https://smart-dynamic-pricing.onrender.com`.
 
 ## Deploy
 
-`backend/render.yaml` describes the Render web service (root `backend`, start
-`uvicorn main:app --host 0.0.0.0 --port $PORT`, health check `/api/health`). The dashboard is
-served by the same app. When hosted separately (GitHub Pages), `window.API_BASE` is the only
-setting that changes; the dashboard then talks to the Render origin and shows a Retry button
-if it is unreachable.
+`render.yaml` at the repo root describes the Render web service (`rootDir: .`, build
+`pip install -r backend/requirements.txt`, start `cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`,
+health check `/api/health`). `.github/workflows/keep-warm.yml` pings `/api/health` every 10 minutes
+to reduce free-tier spin-downs.
+
+**Upgrade path:** the free tier uses in-memory storage paired with browser IndexedDB auto-restore.
+For durable multi-worker server-side persistence, attach a **Render paid persistent disk** or
+**managed PostgreSQL** instance.

@@ -77,7 +77,7 @@ def detect_columns(df: pd.DataFrame) -> dict:
     used = set()
 
     def pick(keys, fallback=None, skip_tokens=()):
-        best_score, best_col = -1, fallback
+        best_score, best_col = 0, fallback
         for c in cols:
             if c in used:
                 continue
@@ -299,14 +299,21 @@ def _confounding_stats(sub: pd.DataFrame, cols: dict, adjusted_elasticity: float
             nuisance_cols.append(X[order, i])
     Z = np.column_stack(nuisance_cols)
     try:
-        p_res = p_ord - Z @ np.linalg.lstsq(Z, p_ord, rcond=None)[0]
-        y_res = y_ord - Z @ np.linalg.lstsq(Z, y_ord, rcond=None)[0]
+        p_hat = Z @ np.linalg.lstsq(Z, p_ord, rcond=None)[0]
+        u_hat = Z @ np.linalg.lstsq(Z, y_ord, rcond=None)[0]
+        p_res = p_ord - p_hat
+        y_res = y_ord - u_hat
         if np.std(p_res) > 1e-9 and np.std(y_res) > 1e-9:
             corr = float(np.corrcoef(p_res, y_res)[0, 1])
         else:
             corr = 0.0
+        if np.std(p_ord) > 1e-9 and np.std(u_hat) > 1e-9:
+            season_corr = float(np.corrcoef(p_ord, u_hat)[0, 1])
+        else:
+            season_corr = 0.0
     except Exception:
         corr = 0.0
+        season_corr = 0.0
 
     # Time-detrended elasticity (including linear time trend in X)
     detrend_diff = 0.0
@@ -318,7 +325,7 @@ def _confounding_stats(sub: pd.DataFrame, cols: dict, adjusted_elasticity: float
         pass
 
     unadj_diff = abs(b_unadj - adjusted_elasticity) if b_unadj is not None else 0.0
-    confounded = (corr > 0.30) or (unadj_diff > 0.5) or (detrend_diff > 0.5)
+    confounded = (corr > 0.30) or (season_corr > 0.30) or (unadj_diff > 0.5) or (detrend_diff > 0.5)
     return confounded, (round(corr, 3) if np.isfinite(corr) else None), (round(b_unadj, 3) if b_unadj is not None else None)
 
 
@@ -464,6 +471,7 @@ def reliability(model: DemandModel) -> dict:
         or model.n_obs < 60
         or wide_ci
         or model.confounded
+        or model.elasticity > -0.3
     )
     high = (
         not model.confounded
@@ -486,6 +494,8 @@ def reliability(model: DemandModel) -> dict:
             why.append("wide uncertainty on the elasticity estimate")
         if model.confounded:
             why.append("prices appear to have been raised when demand was already high")
+        if model.elasticity > -0.3:
+            why.append(f"elasticity {model.elasticity:.2f} is near zero (> -0.30)")
         reasons.append("Low confidence: " + "; ".join(why) + ".")
         level = "Low"
         meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
