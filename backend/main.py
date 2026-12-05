@@ -280,6 +280,11 @@ class PricingRequest(BaseModel):
     dataset_id: str
     row: dict = Field(default_factory=dict)
     objective: str = "profit"
+    prices_independent: bool | None = None
+
+
+class TrustRequest(BaseModel):
+    prices_independent: bool = False
 
 
 class RLRequest(BaseModel):
@@ -376,11 +381,20 @@ async def upload_dataset(request: Request, file: UploadFile = File(...)):
         "profile": profile,
         "cols": cols,
         "filename": filename,
+        "prices_independent": False,
         "bytes": estimate_df_bytes(df),
         "session_id": getattr(request.state, "session_id", None),
     })
     profile["dataset_id"] = dataset_id
+    profile["prices_independent"] = False
     return profile
+
+
+@app.post("/api/dataset/{dataset_id}/trust")
+def set_dataset_trust(dataset_id: str, req: TrustRequest, request: Request):
+    _, rec = _get_df(dataset_id, request)
+    rec["prices_independent"] = bool(req.prices_independent)
+    return {"dataset_id": dataset_id, "prices_independent": rec["prices_independent"]}
 
 
 @app.delete("/api/dataset/{dataset_id}")
@@ -433,8 +447,10 @@ def recommend(req: PricingRequest, request: Request):
     df, rec = _get_df(req.dataset_id, request)
     cols = rec.get("cols") or pr.detect_columns(df)
     target_df = rec.get("dedup_df") if rec.get("dedup_df") is not None else df
+    indep = rec.get("prices_independent", False) if req.prices_independent is None else bool(req.prices_independent)
     try:
-        result = pr.recommend(target_df, cols, req.row, objective=req.objective)
+        result = pr.recommend(target_df, cols, req.row, objective=req.objective,
+                              prices_independent=indep)
     except pr.PricingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     result["currency"] = "USD"  # display currency is handled by the frontend
@@ -492,15 +508,20 @@ class PortfolioRequest(BaseModel):
     dataset_id: str
     objective: str = "profit"
     top: int = 10
+    prices_independent: bool | None = None
 
 
 @app.post("/api/pricing/portfolio")
 def portfolio(req: PortfolioRequest, request: Request):
     df, rec = _get_df(req.dataset_id, request)
-    cols = pr.detect_columns(df)
-    result = pr.portfolio(df, cols, objective=req.objective, top=req.top)
+    cols = rec.get("cols") or pr.detect_columns(df)
+    target_df = rec.get("dedup_df") if rec.get("dedup_df") is not None else df
+    indep = rec.get("prices_independent", False) if req.prices_independent is None else bool(req.prices_independent)
+    result = pr.portfolio(target_df, cols, objective=req.objective, top=req.top,
+                          prices_independent=indep)
     result["currency"] = "USD"
     result["objective"] = req.objective
+    result["prices_independent"] = indep
     return result
 
 

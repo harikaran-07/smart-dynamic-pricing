@@ -108,7 +108,7 @@
   function spinner(show) { overlayEl().classList.toggle("show", !!show); }
 
   /* ---------- modal & upload flow ---------- */
-  var state = { headers: [], rows: [], mapping: {}, fileName: "", applied: false };
+  var state = { headers: [], rows: [], mapping: {}, fileName: "", applied: false, pricesIndependent: false };
 
   function openModal() {
     var m = document.getElementById("px-modal");
@@ -126,7 +126,8 @@
     ["px-progress", "px-preview", "px-error"].forEach(function (id) {
       var el = m.querySelector("#" + id); if (el) el.classList.remove("show");
     });
-    state.headers = []; state.rows = []; state.mapping = {};
+    state.headers = []; state.rows = []; state.mapping = {}; state.pricesIndependent = false;
+    var cb = m.querySelector("#px-independent"); if (cb) cb.checked = false;
   }
 
   function modalEl() {
@@ -144,7 +145,10 @@
       '<div class="px-progress" id="px-progress"><div class="mb"><span id="px-progress-label">Reading file…</span><b id="px-progress-pct">0%</b></div><div class="bar"><i id="px-progress-fill" style="width:0%"></i></div></div>' +
       '<div class="px-error" id="px-error"></div>' +
       '<div class="px-preview" id="px-preview"><b style="font-size:13px">Preview</b> <span style="color:var(--faint);font-size:12px" id="px-preview-meta"></span><div style="overflow:auto;max-height:240px"><table><thead id="px-preview-head"></thead><tbody id="px-preview-body"></tbody></table></div>' +
-      '<div class="px-mapgrid" id="px-mapgrid"><div class="px-mapgrid-title" style="grid-column:1/-1;font-size:13px;font-weight:700;margin-top:6px">Column mapping <span style="font-weight:400;color:var(--faint);font-size:12px">— required fields are highlighted</span></div></div></div>' +
+      '<div class="px-mapgrid" id="px-mapgrid"><div class="px-mapgrid-title" style="grid-column:1/-1;font-size:13px;font-weight:700;margin-top:6px">Column mapping <span style="font-weight:400;color:var(--faint);font-size:12px">— required fields are highlighted</span></div></div>' +
+      '<label style="display:flex;gap:8px;align-items:flex-start;margin-top:14px;font-size:13px;cursor:pointer;text-transform:none;letter-spacing:0">' +
+      '<input type="checkbox" id="px-independent" style="width:auto;margin:2px 0 0"/> ' +
+      '<span>Our price changes were set on a schedule or in a test, not in reaction to demand</span></label></div>' +
       '<div class="px-modal-actions">' +
       '<button id="px-cancel" class="btn-secondary">Cancel</button>' +
       '<button id="px-apply" disabled>Analyze &amp; Use Dataset</button>' + +
@@ -403,10 +407,20 @@
         });
       }).then(function (profile) {
         if (!root.PricingBackend) root.PricingBackend = {};
+        var wasIndep = !!root.PricingBackend.pricesIndependent;
         root.PricingBackend.profile = profile;
         root.PricingBackend.datasetId = profile.dataset_id;
         root.PricingBackend.fileName = cached.fileName || profile.filename;
+        root.PricingBackend.pricesIndependent = wasIndep;
         root.PricingBackend.offline = false;
+        if (wasIndep) {
+          return fetch((window.API_BASE || "") + "/api/dataset/" + encodeURIComponent(profile.dataset_id) + "/trust", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: _authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ prices_independent: true }),
+          }).catch(function () {}).then(function () { return profile.dataset_id; });
+        }
         return profile.dataset_id;
       }).catch(function () {
         return null;
@@ -446,25 +460,38 @@
 
   /* POST the dataset, train the models, and surface the structured results. */
   function uploadToBackend(csvText) {
+    var cb = document.getElementById("px-independent");
+    state.pricesIndependent = !!(cb && cb.checked);
     saveCachedCsv(csvText, state.fileName);
     var fd = new FormData();
     fd.append("file", new Blob(["\uFEFF" + csvText], { type: "text/csv" }), state.fileName.replace(/\.(xlsx|xls)$/i, ".csv"));
     fetch((window.API_BASE || "") + "/api/dataset/upload", { method: "POST", credentials: "same-origin", headers: _authHeaders(), body: fd })
       .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return j; }); })
       .then(function (profile) {
-        setStackLabel("Backend profiling complete \u2014 training models\u2026");
-        var target = profile.suggested_target || ((profile.target_candidates && profile.target_candidates[0]) ? profile.target_candidates[0].column : null);
-        return fetch((window.API_BASE || "") + "/api/pipeline/train", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: _authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ dataset_id: profile.dataset_id, target: target }),
-        }).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return { profile: profile, train: j }; }); });
+        var trustReq = state.pricesIndependent
+          ? fetch((window.API_BASE || "") + "/api/dataset/" + encodeURIComponent(profile.dataset_id) + "/trust", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: _authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ prices_independent: true }),
+            }).catch(function () {})
+          : Promise.resolve();
+        return trustReq.then(function () {
+          setStackLabel("Backend profiling complete \u2014 training models\u2026");
+          var target = profile.suggested_target || ((profile.target_candidates && profile.target_candidates[0]) ? profile.target_candidates[0].column : null);
+          return fetch((window.API_BASE || "") + "/api/pipeline/train", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: _authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ dataset_id: profile.dataset_id, target: target }),
+          }).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return { profile: profile, train: j }; }); });
+        });
       })
       .then(function (res) {
         root.PricingBackend = {
           profile: res.profile, train: res.train,
-          datasetId: res.profile.dataset_id, fileName: state.fileName, offline: false,
+          datasetId: res.profile.dataset_id, fileName: state.fileName,
+          pricesIndependent: state.pricesIndependent, offline: false,
         };
         state.applied = true;
         finishBackendFlow("ok");

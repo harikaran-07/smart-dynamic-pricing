@@ -126,6 +126,7 @@ def test_profit_price_within_five_percent_of_theory(client):
     for pid, truth in TRUTH.items():
         body = client.post("/api/pricing/recommend", json={
             "dataset_id": client.dataset_id, "objective": "profit",
+            "prices_independent": True,
             "row": row_for(data, pid)}).json()
         price = body["optimal"]["price"]
         current = body["current"]["price"]
@@ -180,6 +181,7 @@ def test_rules_only_listed_when_they_clip(client):
     assert interior["rules"] == []
     capped = client.post("/api/pricing/recommend", json={
         "dataset_id": client.dataset_id, "objective": "profit",
+        "prices_independent": True,
         "row": row_for(data, "P001")}).json()
     assert any(r["rule"] == "max-single-step-increase" for r in capped["rules"])
 

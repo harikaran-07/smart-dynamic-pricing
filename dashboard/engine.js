@@ -153,6 +153,7 @@
     { field: "month", label: "Month", hard: false },
     { field: "seasonal_factor", label: "Seasonal Factor", hard: false },
     { field: "holiday", label: "Holiday Flag", hard: false },
+    { field: "experiment", label: "Experiment / Test Group", hard: false },
   ];
 
   var SYNONYMS = {
@@ -168,6 +169,7 @@
     month: ["month", "month_number", "m"],
     seasonal_factor: ["seasonal_factor", "seasonality", "seasonalfactor", "season"],
     holiday: ["holiday", "is_holiday", "holiday_flag", "festival"],
+    experiment: ["experiment", "ab_group", "test_group", "price_test", "is_test", "variant"],
   };
 
   function normName(s) { return String(s || "").toLowerCase().replace(/[\s_\-\.]+/g, ""); }

@@ -164,6 +164,11 @@
     return bk && bk.datasetId ? bk.datasetId : null;
   }
 
+  function isIndependent() {
+    var bk = root.PricingBackend;
+    return !!(bk && bk.pricesIndependent);
+  }
+
   function loadPortfolio() {
     var call = api();
     var id = datasetId();
@@ -173,6 +178,7 @@
       dataset_id: id,
       objective: state.objective,
       top: 50,
+      prices_independent: isIndependent(),
     });
   }
 
@@ -205,6 +211,7 @@
       dataset_id: id,
       objective: state.objective,
       row: row,
+      prices_independent: isIndependent(),
     });
   }
 
@@ -234,9 +241,16 @@
         : kpi("Model", "not trained", "upload again to retry"))
       + "</div>";
 
+    var checked = isIndependent() ? " checked" : "";
+    var trustToggle =
+      '<label style="display:flex;gap:8px;align-items:flex-start;margin-top:14px;padding-top:12px;' +
+      'border-top:1px solid var(--border);font-size:13px;cursor:pointer;text-transform:none;letter-spacing:0;color:var(--ink)">' +
+      '<input type="checkbox" id="pp-independent"' + checked + ' style="width:auto;margin:2px 0 0"/> ' +
+      '<span>Our price changes were set on a schedule or in a test, not in reaction to demand</span></label>';
+
     return '<div class="pp-card"><h3>Dataset report</h3>' +
       '<p class="sub">Profiling and model metrics are computed by the backend on your uploaded CSV.</p>' +
-      chips + kpis + "</div>";
+      chips + kpis + trustToggle + "</div>";
   }
   function chip(label, value) {
     return '<span class="pp-chip">' + esc(label) + ": <b>" + value + "</b></span>";
@@ -326,6 +340,8 @@
       '<div class="meta">' + (up ? "▲" : down ? "▼" : "—") + " " + pct(opt.change_pct) +
       " vs " + money(cur.price) + " today · objective: " + esc(opt.objective) + "</div></div>" +
       '<div class="side">' + reliabilityPill(res.reliability.level) +
+      (res.reliability.precision ? '<br/>Precision: <b>' + esc(res.reliability.precision) +
+        '</b> · Trust: <b>' + esc(res.reliability.trust || "Unverified") + "</b>" : "") +
       "<br/>" + (res.reliability.range_text ? esc(res.reliability.range_text) : ("elasticity " + n(dm.elasticity, 1) +
       (dm.elasticity_ci95 ? ", likely between " + n(dm.elasticity_ci95[0], 1) + " and " +
         n(dm.elasticity_ci95[1], 1) : ""))) +
@@ -422,6 +438,16 @@
       '<div class="pp-actions"><button type="button" id="pp-retry">Retry</button></div></div>';
   }
 
+  function assumptionsCard() {
+    return '<div class="pp-card"><h3>What this assumes</h3>' +
+      '<p class="sub">Plain-language assumptions behind every price recommendation.</p>' +
+      '<div class="pp-reasons">' +
+      '<div class="pp-reason"><span class="ic">1</span><span><b>Price history:</b> demand responds to price the same way it did in your uploaded CSV.</span></div>' +
+      '<div class="pp-reason"><span class="ic">2</span><span><b>No hidden demand changes:</b> if prices were raised because demand was already surging (without an experiment or schedule), elasticity can look flatter or wrong.</span></div>' +
+      '<div class="pp-reason"><span class="ic">3</span><span><b>One-step moves:</b> recommendations stay within ±10% (or ±20% when price independence is verified) and never go below cost.</span></div>' +
+      "</div></div>";
+  }
+
   function contentHtml() {
     if (!P || !P.active()) {
       return '<div class="pp-empty">No dataset loaded yet.<br/>Upload a sales CSV to train the models ' +
@@ -443,7 +469,8 @@
       '<div class="pp-actions"><button type="button" class="btn-secondary" id="pp-export">Download predictions (CSV)</button>' +
       '<button type="button" class="btn-secondary" id="pp-refresh">Refresh</button></div></div>' +
       priceChart(items) +
-      (state.detail ? detailPanel(state.detail) : "");
+      (state.detail ? detailPanel(state.detail) : "") +
+      assumptionsCard();
   }
 
   function bind() {
@@ -472,6 +499,22 @@
 
     var exp = host.querySelector("#pp-export");
     if (exp) exp.onclick = exportCsv;
+
+    var indepCb = host.querySelector("#pp-independent");
+    if (indepCb) {
+      indepCb.onchange = function () {
+        if (!root.PricingBackend) root.PricingBackend = {};
+        root.PricingBackend.pricesIndependent = !!indepCb.checked;
+        var call = api();
+        var id = datasetId();
+        var p = (call && id)
+          ? call("/api/dataset/" + encodeURIComponent(id) + "/trust", {
+              prices_independent: !!indepCb.checked,
+            }).catch(function () {})
+          : Promise.resolve();
+        p.then(function () { fetchAll(true); });
+      };
+    }
 
     if (state.detail) detailChart(state.detail);
     attachPriceChart();

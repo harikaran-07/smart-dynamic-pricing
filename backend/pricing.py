@@ -60,6 +60,7 @@ class DemandModel:
     confound_corr: float | None = None
     unadjusted_elasticity: float | None = None
     unsupported_reason: str | None = None
+    has_experiment: bool = False
 
 
 class PricingError(ValueError):
@@ -108,9 +109,12 @@ def detect_columns(df: pd.DataFrame) -> dict:
     group = pick(["product id", "product", "sku", "category"], fallback=None)
     date = pick(["order date", "sale date", "transaction date", "date", "day"],
                 fallback=None)
+    experiment = pick(["experiment", "ab group", "test group", "price test", "is test", "variant"],
+                      fallback=None)
     return {
         "price": price, "cost": cost, "units": units, "competitor": competitor,
         "inventory": inventory, "discount": discount, "group": group, "date": date,
+        "experiment": experiment,
     }
 
 
@@ -408,13 +412,20 @@ def build_demand_model(df: pd.DataFrame, cols: dict, row: dict,
     observed_max = float(_num(sub[cols["units"]]).max())
     inventory = _n(row.get(cols["inventory"]), None) if cols["inventory"] else None
     ceiling = max(DEMAND_CEILING_MULT * observed_max, float(inventory or 0))
+    has_exp = False
+    exp_col = cols.get("experiment")
+    if exp_col and exp_col in sub.columns:
+        try:
+            has_exp = sub[exp_col].dropna().astype(str).str.strip().nunique() > 1
+        except Exception:
+            has_exp = False
 
     return DemandModel(
         kind=kind, elasticity=elasticity, intercept=intercept, r2=r2, n_obs=n,
         ceiling=ceiling, se=se, ci_low=ci_low, ci_high=ci_high,
         p_value=p_value, controls=control_report,
         confounded=confounded, confound_corr=confound_corr,
-        unadjusted_elasticity=unadj_e,
+        unadjusted_elasticity=unadj_e, has_experiment=has_exp,
     )
 
 
@@ -430,14 +441,20 @@ def demand_at(model: DemandModel, price: float) -> float:
 # --------------------------------------------------------------------------
 # reliability
 # --------------------------------------------------------------------------
-def reliability(model: DemandModel) -> dict:
-    """Reliability label from the fitted curve — never a marketing score.
+def reliability(model: DemandModel, prices_independent: bool = False) -> dict:
+    """Reliability label split into Precision (data/fit) and Trust (independence).
 
-    Low    : R² < 0.10, or 95% CI includes 0, or n < 60, or CI half-width > 0.6,
-             or confounded (price raised when demand was already high).
-    High   : R² >= 0.30 AND n >= 150 AND CI excludes 0 AND half-width <= 0.35
-             AND not confounded AND elasticity is inside [-3, -0.3].
-    Medium : everything else.
+    Precision:
+      Low    : R² < 0.10, or 95% CI includes 0, or n < 60, or CI half-width > 0.6,
+               or confounded, or elasticity > -0.3.
+      High   : R² >= 0.30 AND n >= 150 AND CI excludes 0 AND half-width <= 0.35
+               AND not confounded AND elasticity is inside [-3, -0.3].
+      Medium : everything else.
+
+    Trust:
+      Verified   : prices_independent is True OR model.has_experiment is True (and not confounded).
+      Confounded : confounding check fired.
+      Unverified : otherwise (overall level capped at Medium).
     """
     reasons = []
     ci_includes_zero = True
@@ -496,14 +513,12 @@ def reliability(model: DemandModel) -> dict:
             why.append("prices appear to have been raised when demand was already high")
         if model.elasticity > -0.3:
             why.append(f"elasticity {model.elasticity:.2f} is near zero (> -0.30)")
-        reasons.append("Low confidence: " + "; ".join(why) + ".")
-        level = "Low"
-        meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
+        reasons.append("Precision Low: " + "; ".join(why) + ".")
+        precision = "Low"
     elif high:
-        reasons.append("High confidence: good fit, enough history, narrow uncertainty, "
+        reasons.append("Precision High: good fit, enough history, narrow uncertainty, "
                        "and elasticity in a plausible range.")
-        level = "High"
-        meaning = "High reliability: enough history and narrow uncertainty to act on, though a small live test is still wise."
+        precision = "High"
     else:
         missing = []
         if model.r2 < 0.30:
@@ -515,12 +530,49 @@ def reliability(model: DemandModel) -> dict:
         if not (-3.0 <= model.elasticity <= -0.3):
             missing.append(f"elasticity {model.elasticity:.2f} outside [-3, -0.3]")
         if missing:
-            reasons.append("Medium confidence: " + "; ".join(missing) + ".")
+            reasons.append("Precision Medium: " + "; ".join(missing) + ".")
+        precision = "Medium"
+
+    trusted = bool(prices_independent or model.has_experiment) and not model.confounded
+    if model.confounded:
+        trust = "Confounded"
+        trust_reason = "Prices appear to have been raised when demand was already high."
+    elif model.has_experiment:
+        trust = "Verified"
+        trust_reason = "An experiment/test-group column varies within this product."
+    elif prices_independent:
+        trust = "Verified"
+        trust_reason = "Confirmed price changes were set on a schedule or in a test, not in reaction to demand."
+    else:
+        trust = "Unverified"
+        trust_reason = (
+            "This estimate assumes prices were not changed in reaction to demand. "
+            "If you raised prices when demand was high, it can be badly wrong. "
+            "Test any change over 10% on a small group first."
+        )
+
+    if model.confounded or precision == "Low":
+        level = "Low"
+        meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
+    elif not trusted:
+        level = "Medium"
+        meaning = (
+            "Medium reliability (Trust Unverified): statistical precision is "
+            f"{precision}, but price independence is unverified so moves are capped at ±10%."
+        )
+    elif precision == "High":
+        level = "High"
+        meaning = "High reliability: strong precision and verified price independence, though a small live test is still wise."
+    else:
         level = "Medium"
         meaning = "Medium reliability: directional signal is usable, but validate with a small test before a full rollout."
 
     return {
         "level": level,
+        "precision": precision,
+        "trust": trust,
+        "trusted": trusted,
+        "trust_reason": trust_reason,
         "score": None,
         "max": None,
         "reasons": reasons,
@@ -556,7 +608,8 @@ def _fit_with_fallback(df: pd.DataFrame, cols: dict, row: dict):
 
 
 def recommend(df: pd.DataFrame, cols: dict, row: dict,
-              objective: str = "profit") -> dict:
+              objective: str = "profit",
+              prices_independent: bool = False) -> dict:
     """Compute the price recommendation for one product row."""
     if not cols["price"] or not cols["units"]:
         return _unsupported(
@@ -586,11 +639,18 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
                "insufficient for reliable dynamic-price optimisation."
         )
 
+    rel = reliability(model, prices_independent=prices_independent)
     warnings: list[str] = []
     if model.confounded:
         warnings.append(
             "Prices appear to have been raised when demand was already high, "
             "so this estimate may be wrong. Run a price test before acting."
+        )
+    if not rel["trusted"]:
+        warnings.append(
+            "This estimate assumes prices were not changed in reaction to demand. "
+            "If you raised prices when demand was high, it can be badly wrong. "
+            "Test any change over 10% on a small group first."
         )
     objective = (objective or "profit").lower()
     has_cost = bool(cur_cost and cur_cost > 0)
@@ -605,13 +665,15 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
             "is no cost floor."
         )
 
+    step_cap_pct = MAX_PRICE_INCREASE_PCT if rel["trusted"] else 10.0
+    step_floor_mult = PRICE_GRID_MIN if rel["trusted"] else 0.90
     floor = cur_cost if has_cost else cur_price * MIN_PRICE_FALLBACK_MULT
-    cap = cur_price * (1 + MAX_PRICE_INCREASE_PCT / 100.0)
-    lo = max(cur_price * PRICE_GRID_MIN, floor)
+    cap = cur_price * (1 + step_cap_pct / 100.0)
+    lo = max(cur_price * step_floor_mult, floor)
     hi = cap
-    if lo > hi:                       # cost floor above the +20% cap
+    if lo > hi:                       # cost floor above the cap
         warnings.append(
-            f"The cost floor {floor:.2f} is above the +{MAX_PRICE_INCREASE_PCT:.0f}% "
+            f"The cost floor {floor:.2f} is above the +{step_cap_pct:.0f}% "
             f"cap {cap:.2f}; the recommendation is clamped to the cap."
         )
         lo = hi
@@ -652,18 +714,24 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
 
     # ---- rules: listed only when they actually bound the result ----------
     rules = []
-    if has_cost and opt_price <= lo + 1e-9 and lo > cur_price * PRICE_GRID_MIN + 1e-12:
+    if has_cost and opt_price <= lo + 1e-9 and lo > cur_price * step_floor_mult + 1e-12:
         rules.append({
             "rule": "price-floor-at-cost",
             "applied": True,
             "detail": f"The recommendation sits on the cost floor {cur_cost:.2f}: no "
                       "candidate below cost is allowed because that would be loss-making.",
         })
-    if opt_price >= hi - 1e-9:
+    if not rel["trusted"] and (opt_price >= hi - 1e-9 or (opt_price <= lo + 1e-9 and lo <= cur_price * 0.90 + 1e-9 and (not has_cost or cur_cost < lo - 1e-9))):
+        rules.append({
+            "rule": "unverified-trust-step-cap",
+            "applied": True,
+            "detail": "Limited to 10% because price history may reflect demand.",
+        })
+    elif opt_price >= hi - 1e-9:
         rules.append({
             "rule": "max-single-step-increase",
             "applied": True,
-            "detail": f"The recommendation sits on the +{MAX_PRICE_INCREASE_PCT:.0f}% cap "
+            "detail": f"The recommendation sits on the +{step_cap_pct:.0f}% cap "
                       f"({cur_price:.2f} → {cap:.2f}); prices are never raised more than that in one step.",
         })
     if model.ceiling and abs(opt_demand - model.ceiling) < 1e-6:
@@ -753,7 +821,7 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
             ),
             "controls": model.controls,
         },
-        "reliability": reliability(model),
+        "reliability": rel,
         "rules": rules,
         "warnings": warnings,
         "sensitivity": sensitivity,
@@ -897,7 +965,7 @@ def _recent_row(sub: pd.DataFrame, cols: dict) -> dict:
 
 
 def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
-              top: int = 10) -> dict:
+              top: int = 10, prices_independent: bool = False) -> dict:
     """Per-product recommendations across the catalogue.
 
     The current price of each product is the median price of the last 14 days
@@ -920,7 +988,8 @@ def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
             row = _recent_row(sub, cols)
             if not row.get(cols["price"]):
                 continue
-            rec = recommend(df, cols, row, objective=objective)
+            rec = recommend(df, cols, row, objective=objective,
+                            prices_independent=prices_independent)
             if not rec.get("supports_optimization"):
                 continue
             items.append({
@@ -935,11 +1004,14 @@ def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
                 "current_profit": rec["current"].get("estimated_profit"),
                 "elasticity": rec["demand_model"]["elasticity"],
                 "reliability": rec["reliability"]["level"],
+                "precision": rec["reliability"]["precision"],
+                "trust": rec["reliability"]["trust"],
             })
             seen += 1
     else:
         row = _recent_row(df, cols)
-        rec = recommend(df, cols, row, objective=objective)
+        rec = recommend(df, cols, row, objective=objective,
+                        prices_independent=prices_independent)
         if rec.get("supports_optimization"):
             items.append({
                 "product": "(whole dataset)",
@@ -953,6 +1025,8 @@ def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
                 "current_profit": rec["current"].get("estimated_profit"),
                 "elasticity": rec["demand_model"]["elasticity"],
                 "reliability": rec["reliability"]["level"],
+                "precision": rec["reliability"]["precision"],
+                "trust": rec["reliability"]["trust"],
             })
             seen = 1
 
