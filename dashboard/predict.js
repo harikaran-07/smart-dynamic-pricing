@@ -279,15 +279,16 @@
         '<td class="num">' + n(it.expected_demand, 1) + "</td>" +
         '<td class="num">' + money(it.expected_revenue, 0) + "</td>" +
         '<td class="num">' + (it.expected_profit != null ? money(it.expected_profit, 0) : "—") + "</td>" +
-        "<td>" + reliabilityPill(it.reliability) + "</td></tr>";
+        "<td>" + reliabilityPill(it.reliability) + "</td>" +
+        "<td>" + esc(it.estimate_source || "this product") + "</td></tr>";
     }).join("");
     return '<div class="pp-section-head"><h3>Recommendations</h3>' +
       '<span class="pp-chip">' + items.length + " products · objective: " +
       esc(state.objective) + "</span></div>" +
       '<div class="pp-scroll"><table class="pp-table"><thead><tr>' +
       ["Product", "Current", "Recommended", "Change", "Elasticity", "Demand/day",
-        "Revenue/day", "Profit/day", "Reliability"].map(function (h, i) {
-        return '<th' + (i > 0 ? ' class="num"' : "") + ">" + h + "</th>";
+        "Revenue/day", "Profit/day", "Reliability", "Estimate source"].map(function (h, i) {
+        return '<th' + (i > 0 && i < 8 ? ' class="num"' : "") + ">" + h + "</th>";
       }).join("") + "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
       '<p style="font-size:12.5px;color:var(--muted);margin:10px 0 0">' +
       "Current price is the median of the last 14 days. Reliability is Low when R² &lt; 0.10, " +
@@ -333,7 +334,16 @@
     }
     var opt = res.optimal, cur = res.current, dm = res.demand_model;
     var up = opt.change_pct > 0, down = opt.change_pct < 0;
+    var estSource = res.estimate_source || (dm && dm.estimate_source) || "this product";
+    var pooledBanner = estSource !== "this product"
+      ? '<div class="pp-reason down" style="margin-bottom:14px"><span class="ic">!</span><span>' +
+        (estSource === "similar products"
+          ? "Estimated from similar products, not this product's own history"
+          : "Estimated from all products combined, not this product's own history") +
+        "</span></div>"
+      : "";
     var hero =
+      pooledBanner +
       '<div class="hero"><div>' +
       '<div class="label">Recommended price</div>' +
       '<div class="hero-num">' + money(opt.price) + "</div>" +
@@ -574,11 +584,11 @@
   function exportCsv() {
     if (!state.portfolio || !state.portfolio.items) return;
     var headers = ["product", "current_price", "recommended_price", "change_pct", "elasticity",
-      "expected_demand", "expected_revenue", "expected_profit", "reliability"];
+      "expected_demand", "expected_revenue", "expected_profit", "reliability", "precision", "trust", "estimate_source"];
     var rows = state.portfolio.items.map(function (it) {
       return [it.product, it.current_price, it.recommended_price, it.change_pct, it.elasticity,
         it.expected_demand, it.expected_revenue, it.expected_profit == null ? "" : it.expected_profit,
-        it.reliability];
+        it.reliability, it.precision || "", it.trust || "", it.estimate_source || "this product"];
     });
     var csv = P.toCSV(headers, rows, { formulaSafe: true });
     P.download("smart-pricing-predictions-" + new Date().toISOString().slice(0, 10) + ".csv", csv);
@@ -682,16 +692,20 @@
     }
     var raw = state.portfolio && state.portfolio.items ? state.portfolio.items : state.portfolio;
     var items = Array.isArray(raw) ? raw : [];
-    var total = items.reduce(function (acc, it) {
+    var ownItems = items.filter(function (it) {
+      return !it.estimate_source || it.estimate_source === "this product";
+    });
+    var pooledCount = items.length - ownItems.length;
+    var total = ownItems.reduce(function (acc, it) {
       if (it.expected_profit == null || it.current_profit == null) return acc;
       return acc + (it.expected_profit - it.current_profit);
     }, 0);
     var raised = items.filter(function (it) { return it.change_pct > 0; }).length;
     host.innerHTML = '<div class="pp-panel"><div class="pp-card" style="padding:18px 20px">' +
       '<div class="pp-kpis">' +
-      kpi("Products", n(items.length), "with a usable demand curve") +
+      kpi("Products", n(items.length), pooledCount ? (n(pooledCount) + " pooled excluded from total") : "with a usable demand curve") +
       kpi("Price increases", n(raised), "of " + n(items.length) + " recommendations") +
-      (total ? kpi("Daily profit impact", money(total, 0), "sum of all products at the recommended prices") : "") +
+      (total ? kpi("Daily profit impact", money(total, 0), "products with own history at recommended prices") : "") +
       "</div></div>" + portfolioTable(items) + "</div>";
   }
 

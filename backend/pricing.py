@@ -551,9 +551,16 @@ def reliability(model: DemandModel, prices_independent: bool = False) -> dict:
             "Test any change over 10% on a small group first."
         )
 
-    if model.confounded or precision == "Low":
+    if model.confounded or precision == "Low" or model.kind in ("category", "pooled"):
         level = "Low"
-        meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
+        if model.kind in ("category", "pooled") and not model.confounded and precision != "Low":
+            meaning = (
+                "Low reliability: estimated from pooled data across products rather than "
+                "this product's own history; moves are capped at ±10%."
+            )
+            reasons.append("Pooled estimate: capped at Low reliability.")
+        else:
+            meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
     elif not trusted:
         level = "Medium"
         meaning = (
@@ -594,16 +601,33 @@ def _unsupported(reason: str) -> dict:
     }
 
 
+def _estimate_source(kind: str) -> str:
+    if kind == "product":
+        return "this product"
+    if kind == "category":
+        return "similar products"
+    return "all products"
+
+
 def _fit_with_fallback(df: pd.DataFrame, cols: dict, row: dict):
     group_key = cols.get("group")
     group_val = str(row.get(group_key, "") or "") if group_key else None
-    model = build_demand_model(df, cols, row, group_key, group_val, "product")
-    if model.kind != "unsupported":
-        return model
     if group_key:
-        pooled = build_demand_model(df, cols, row, None, None, "category")
-        if pooled.kind != "unsupported":
-            return pooled
+        sub = _subset(df, cols, group_key, group_val)
+        if len(sub) >= MIN_GROUP_ROWS:
+            # Product has enough rows: return its own fit (even if unsupported)
+            return build_demand_model(df, cols, row, group_key, group_val, "product")
+        # Too few rows for this product: fall back to category (if present) or all products
+        cat_col = next(
+            (c for c in df.columns if str(c).lower().strip() in ("category", "product_category", "department") and c != group_key),
+            None,
+        )
+        cat_val = row.get(cat_col) if cat_col else None
+        if cat_col and cat_val is not None:
+            cat_model = build_demand_model(df, cols, row, cat_col, cat_val, "category")
+            if cat_model.kind != "unsupported":
+                return cat_model
+        return build_demand_model(df, cols, row, None, None, "pooled")
     return build_demand_model(df, cols, row, None, None, "pooled")
 
 
@@ -665,8 +689,10 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
             "is no cost floor."
         )
 
-    step_cap_pct = MAX_PRICE_INCREASE_PCT if rel["trusted"] else 10.0
-    step_floor_mult = PRICE_GRID_MIN if rel["trusted"] else 0.90
+    is_pooled = model.kind in ("category", "pooled")
+    allow_wide = rel["trusted"] and not is_pooled
+    step_cap_pct = MAX_PRICE_INCREASE_PCT if allow_wide else 10.0
+    step_floor_mult = PRICE_GRID_MIN if allow_wide else 0.90
     floor = cur_cost if has_cost else cur_price * MIN_PRICE_FALLBACK_MULT
     cap = cur_price * (1 + step_cap_pct / 100.0)
     lo = max(cur_price * step_floor_mult, floor)
@@ -803,11 +829,14 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
             if cur_profit else None
         )
 
+    est_source = _estimate_source(model.kind)
     return {
         "supports_optimization": True,
         "reason": None,
+        "estimate_source": est_source,
         "demand_model": {
             "kind": model.kind,
+            "estimate_source": est_source,
             "r2": round(model.r2, 3),
             "n_obs": model.n_obs,
             "elasticity": round(model.elasticity, 3),
@@ -1006,6 +1035,7 @@ def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
                 "reliability": rec["reliability"]["level"],
                 "precision": rec["reliability"]["precision"],
                 "trust": rec["reliability"]["trust"],
+                "estimate_source": rec["estimate_source"],
             })
             seen += 1
     else:
@@ -1027,6 +1057,7 @@ def portfolio(df: pd.DataFrame, cols: dict, objective: str = "profit",
                 "reliability": rec["reliability"]["level"],
                 "precision": rec["reliability"]["precision"],
                 "trust": rec["reliability"]["trust"],
+                "estimate_source": rec["estimate_source"],
             })
             seen = 1
 
