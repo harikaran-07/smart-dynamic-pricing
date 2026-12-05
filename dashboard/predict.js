@@ -535,7 +535,7 @@
         it.expected_demand, it.expected_revenue, it.expected_profit == null ? "" : it.expected_profit,
         it.reliability];
     });
-    var csv = P.toCSV(headers, rows);
+    var csv = P.toCSV(headers, rows, { formulaSafe: true });
     P.download("smart-pricing-predictions-" + new Date().toISOString().slice(0, 10) + ".csv", csv);
     if (root.PricingUI && root.PricingUI.toast) {
       root.PricingUI.toast("Export ready", "Backend predictions downloaded as CSV.", "ok");

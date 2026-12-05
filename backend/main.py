@@ -8,18 +8,27 @@ Deployable on Render (see render.yaml). No API keys or secrets required.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 import os
+import secrets
 import threading
+import time
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import dataset as ds
 import pipeline as pl
 import pricing as pr
+import security as sec
 from store import DatasetStore, estimate_df_bytes
+
+logger = logging.getLogger("smart_pricing")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 def _json_safe(row: dict) -> dict:
     out = {}
@@ -67,10 +76,120 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # public dashboard demo — no credentials are ever sent
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=sec.allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", sec.SESSION_HEADER, sec.ACCESS_HEADER],
 )
+
+_MAX_UPLOAD_BODY = ds.MAX_BYTES + 1024 * 1024  # 10 MB CSV + multipart overhead
+_MAX_JSON_BODY = 2 * 1024 * 1024               # 2 MB for JSON API calls
+
+_RATE_RULES = {
+    "/api/dataset/upload": ("upload", 10, 3600),
+    "/api/pipeline/train": ("train", 5, 3600),
+    "/api/pricing/recommend": ("pricing", 120, 60),
+    "/api/pricing/portfolio": ("pricing", 120, 60),
+}
+
+
+@app.middleware("http")
+async def security_and_logging_middleware(request: Request, call_next):
+    request_id = secrets.token_hex(6)
+    request.state.request_id = request_id
+    t0 = time.perf_counter()
+    path = request.url.path
+    method = request.method
+
+    session_id, is_new_session = sec.get_session_id(request)
+    request.state.session_id = session_id
+
+    def _finalize(resp):
+        for k, v in sec.SECURITY_HEADERS.items():
+            resp.headers.setdefault(k, v)
+        resp.headers.setdefault("X-Request-ID", request_id)
+        if is_new_session:
+            resp.set_cookie(
+                key=sec.SESSION_COOKIE,
+                value=session_id,
+                httponly=True,
+                samesite="lax",
+                secure=request.url.scheme == "https",
+                path="/",
+            )
+        return resp
+
+    # Enforce body-size limit before reading the body when Content-Length is sent
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            cl_val = int(cl)
+        except ValueError:
+            cl_val = 0
+        limit = _MAX_UPLOAD_BODY if path == "/api/dataset/upload" else _MAX_JSON_BODY
+        if cl_val > limit:
+            resp = JSONResponse(
+                status_code=413,
+                content={"detail": f"Request body too large (limit {limit // (1024 * 1024)} MB)."},
+            )
+            logger.info("request_id=%s route=%s %s status=413 duration_ms=%.1f error_type=PayloadTooLarge",
+                        request_id, method, path, (time.perf_counter() - t0) * 1000)
+            return _finalize(resp)
+
+    # Optional access gate on /api/* except /api/health
+    if path.startswith("/api/") and path != "/api/health" and method != "OPTIONS":
+        if not sec.check_access_code(request):
+            resp = JSONResponse(
+                status_code=401,
+                content={"detail": "Access code required.", "access_code_required": True},
+            )
+            logger.info("request_id=%s route=%s %s status=401 duration_ms=%.1f error_type=Unauthorized",
+                        request_id, method, path, (time.perf_counter() - t0) * 1000)
+            return _finalize(resp)
+
+    # Rate limiting
+    rule = _RATE_RULES.get(path) if method == "POST" else None
+    if rule:
+        bucket, lim, win = rule
+        ip = sec.client_ip(request)
+        allowed, retry_after = sec.RATE_LIMITER.check(bucket, ip, lim, win)
+        if not allowed:
+            resp = JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={"detail": f"Rate limit exceeded. Try again in {retry_after} seconds."},
+            )
+            logger.info("request_id=%s route=%s %s status=429 duration_ms=%.1f error_type=RateLimited",
+                        request_id, method, path, (time.perf_counter() - t0) * 1000)
+            return _finalize(resp)
+
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        error_id = secrets.token_hex(6)
+        logger.error("request_id=%s route=%s %s status=500 duration_ms=%.1f error_type=%s error_id=%s",
+                     request_id, method, path, (time.perf_counter() - t0) * 1000,
+                     type(exc).__name__, error_id)
+        return _finalize(JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error (ref: {error_id}).", "error_id": error_id},
+        ))
+
+    logger.info("request_id=%s route=%s %s status=%d duration_ms=%.1f",
+                request_id, method, path, response.status_code, (time.perf_counter() - t0) * 1000)
+    return _finalize(response)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    error_id = secrets.token_hex(6)
+    req_id = getattr(request.state, "request_id", "-")
+    logger.error("request_id=%s route=%s %s status=500 error_type=%s error_id=%s",
+                 req_id, request.method, request.url.path, type(exc).__name__, error_id)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error (ref: {error_id}).", "error_id": error_id},
+    )
 
 
 class TrainRequest(BaseModel):
@@ -98,10 +217,15 @@ class NegotiateRequest(BaseModel):
     max_rounds: int = 5
 
 
-def _get_df(dataset_id: str):
+def _get_df(dataset_id: str, request: Request | None = None):
     rec = STORE.get(dataset_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Dataset not found — upload it again.")
+    if request is not None:
+        owner = rec.get("session_id")
+        sid = getattr(request.state, "session_id", None)
+        if owner and sid != owner:
+            raise HTTPException(status_code=403, detail="You do not have access to this dataset.")
     return rec["df"], rec
 
 
@@ -121,15 +245,15 @@ def health():
 
 
 @app.get("/api/datasets/{dataset_id}")
-def get_dataset(dataset_id: str):
-    df, rec = _get_df(dataset_id)
+def get_dataset(dataset_id: str, request: Request):
+    df, rec = _get_df(dataset_id, request)
     profile = dict(rec["profile"])
     profile["dataset_id"] = dataset_id
     return profile
 
 
 @app.post("/api/dataset/upload")
-async def upload_dataset(file: UploadFile = File(...)):
+async def upload_dataset(request: Request, file: UploadFile = File(...)):
     filename = ds.sanitize_filename(file.filename or "upload.csv")
     if not filename.lower().endswith(".csv"):
         raise HTTPException(
@@ -137,12 +261,23 @@ async def upload_dataset(file: UploadFile = File(...)):
             detail="Unsupported file type. Only .csv files are accepted — never "
                    "upload executable or spreadsheet binaries.",
         )
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 65536
     try:
-        data = await file.read()
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > ds.MAX_BYTES:
+                raise HTTPException(status_code=413, detail="File exceeds the 10 MB limit.")
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    except HTTPException:
+        raise
     except Exception as exc:  # pragma: no cover
         raise HTTPException(status_code=400, detail="Could not read the uploaded file.") from exc
-    if len(data) > ds.MAX_BYTES:
-        raise HTTPException(status_code=400, detail="File exceeds the 10 MB limit.")
 
     try:
         df = ds.parse_csv(data)
@@ -157,21 +292,28 @@ async def upload_dataset(file: UploadFile = File(...)):
         "profile": profile,
         "filename": filename,
         "bytes": estimate_df_bytes(df),
+        "session_id": getattr(request.state, "session_id", None),
     })
     profile["dataset_id"] = dataset_id
     return profile
 
 
 @app.delete("/api/dataset/{dataset_id}")
-def delete_dataset(dataset_id: str):
-    if not STORE.delete(dataset_id):
+def delete_dataset(dataset_id: str, request: Request):
+    rec = STORE.get(dataset_id)
+    if not rec:
         raise HTTPException(status_code=404, detail="Dataset not found.")
+    owner = rec.get("session_id")
+    sid = getattr(request.state, "session_id", None)
+    if owner and sid != owner:
+        raise HTTPException(status_code=403, detail="You do not have access to this dataset.")
+    STORE.delete(dataset_id)
     return {"status": "deleted", "dataset_id": dataset_id}
 
 
 @app.post("/api/pipeline/train")
-def train(req: TrainRequest):
-    df, rec = _get_df(req.dataset_id)
+def train(req: TrainRequest, request: Request):
+    df, rec = _get_df(req.dataset_id, request)
     try:
         result = pl.run_pipeline(df, req.target, req.features)
     except pl.PipelineError as exc:
@@ -187,8 +329,8 @@ def train(req: TrainRequest):
 
 
 @app.post("/api/pricing/recommend")
-def recommend(req: PricingRequest):
-    df, rec = _get_df(req.dataset_id)
+def recommend(req: PricingRequest, request: Request):
+    df, rec = _get_df(req.dataset_id, request)
     cols = pr.detect_columns(df)
     try:
         result = pr.recommend(df, cols, req.row, objective=req.objective)
@@ -199,9 +341,9 @@ def recommend(req: PricingRequest):
 
 
 @app.post("/api/rl-price")
-def rl_price(req: RLRequest):
+def rl_price(req: RLRequest, request: Request):
     """Tabular Q-learning trained on the demand curve fitted from the dataset."""
-    df, _ = _get_df(req.dataset_id)
+    df, _ = _get_df(req.dataset_id, request)
     cols = pr.detect_columns(df)
     row = req.row or {}
     if not row:
@@ -252,8 +394,8 @@ class PortfolioRequest(BaseModel):
 
 
 @app.post("/api/pricing/portfolio")
-def portfolio(req: PortfolioRequest):
-    df, rec = _get_df(req.dataset_id)
+def portfolio(req: PortfolioRequest, request: Request):
+    df, rec = _get_df(req.dataset_id, request)
     cols = pr.detect_columns(df)
     result = pr.portfolio(df, cols, objective=req.objective, top=req.top)
     result["currency"] = "USD"
@@ -262,9 +404,9 @@ def portfolio(req: PortfolioRequest):
 
 
 @app.get("/api/dataset/sample")
-def dataset_sample(dataset_id: str, n: int = 500):
+def dataset_sample(dataset_id: str, request: Request, n: int = 500):
     """Raw rows for dashboard charts (price/demand scatter, history trends)."""
-    df, _ = _get_df(dataset_id)
+    df, _ = _get_df(dataset_id, request)
     n = max(20, min(int(n), 2000))
     cols = pr.detect_columns(df)
     keep = set()

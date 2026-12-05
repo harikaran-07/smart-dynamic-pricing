@@ -55,6 +55,9 @@ def ok(cond: bool, msg: str) -> None:
         fails += 1
 
 
+_OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+
+
 def request(base: str, path: str, body=None, timeout: int = 120, raw=False):
     url = base.rstrip("/") + path
     data = None
@@ -64,7 +67,7 @@ def request(base: str, path: str, body=None, timeout: int = 120, raw=False):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers,
                                 method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as res:
+    with _OPENER.open(req, timeout=timeout) as res:
         payload = res.read()
         if raw:
             return payload.decode("utf-8", "replace")
@@ -85,7 +88,7 @@ def upload_csv(base: str) -> dict:
         base.rstrip("/") + "/api/dataset/upload", data=body,
         headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
         method="POST")
-    with urllib.request.urlopen(req, timeout=180) as res:
+    with _OPENER.open(req, timeout=180) as res:
         return json.loads(res.read().decode())
 
 
@@ -130,7 +133,7 @@ def main() -> int:
         html = request(base, "/", raw=True)
         ok("--bg:#F6EFE6" in html, "warm sand background token present")
         ok("Fraunces" in html and "fonts.googleapis.com" in html, "Fraunces font linked")
-        ok("Upload &amp; Analytics" in html and "Portfolio" in html, "nav pages present")
+        ok("Upload &amp; Analytics" in html and "Price Recommendations" in html, "nav pages present")
         ok("Manual Mode" not in html, "no Manual Mode switcher in the page")
         ok('value="USD"' in html and 'value="INR"' in html,
            "currency selector offers USD and INR")

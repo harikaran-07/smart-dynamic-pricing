@@ -374,6 +374,15 @@
     }).catch(function () {});
   }
 
+  function _authHeaders(extra) {
+    var h = extra ? Object.assign({}, extra) : {};
+    try {
+      var code = sessionStorage.getItem("sdp_access_code");
+      if (code) h["X-Access-Code"] = code;
+    } catch (_) {}
+    return h;
+  }
+
   function restoreDataset() {
     if (_restorePromise) return _restorePromise;
     _restorePromise = loadCachedCsv().then(function (cached) {
@@ -385,6 +394,7 @@
       return fetch((window.API_BASE || "") + "/api/dataset/upload", {
         method: "POST",
         credentials: "same-origin",
+        headers: _authHeaders(),
         body: fd,
       }).then(function (r) {
         return r.json().then(function (j) {
@@ -414,6 +424,7 @@
       ? fetch((window.API_BASE || "") + "/api/dataset/" + encodeURIComponent(id), {
           method: "DELETE",
           credentials: "same-origin",
+          headers: _authHeaders(),
         }).catch(function () {})
       : Promise.resolve();
     return req.then(function () {
@@ -438,14 +449,15 @@
     saveCachedCsv(csvText, state.fileName);
     var fd = new FormData();
     fd.append("file", new Blob(["\uFEFF" + csvText], { type: "text/csv" }), state.fileName.replace(/\.(xlsx|xls)$/i, ".csv"));
-    fetch((window.API_BASE || "") + "/api/dataset/upload", { method: "POST", credentials: "same-origin", body: fd })
+    fetch((window.API_BASE || "") + "/api/dataset/upload", { method: "POST", credentials: "same-origin", headers: _authHeaders(), body: fd })
       .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return j; }); })
       .then(function (profile) {
         setStackLabel("Backend profiling complete \u2014 training models\u2026");
         var target = profile.suggested_target || ((profile.target_candidates && profile.target_candidates[0]) ? profile.target_candidates[0].column : null);
         return fetch((window.API_BASE || "") + "/api/pipeline/train", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          headers: _authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ dataset_id: profile.dataset_id, target: target }),
         }).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return { profile: profile, train: j }; }); });
       })

@@ -38,10 +38,17 @@ class DatasetError(ValueError):
 
 def parse_csv(data: bytes) -> pd.DataFrame:
     """Parse uploaded CSV bytes into a DataFrame. Raises DatasetError."""
+    if not data or not data.strip():
+        raise DatasetError("The uploaded CSV file is empty.")
     if read_bytes_limit(data) > MAX_BYTES:
         raise DatasetError(
             "File is larger than the 10 MB limit. Please upload a smaller CSV."
         )
+    if b"\x00" in data[:65536] or b"\x00" in data:
+        raise DatasetError("Binary or null-byte content is not allowed in CSV files.")
+    for sig in (b"PK\x03\x04", b"%PDF-", b"\x7fELF", b"MZ"):
+        if data.startswith(sig):
+            raise DatasetError("Unsupported binary file. Only plain-text .csv files are accepted.")
     text = None
     for enc in ("utf-8-sig", "utf-8", "latin-1"):
         try:

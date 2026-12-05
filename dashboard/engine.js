@@ -620,10 +620,17 @@
     return state.analytics;
   }
 
-  function toCSV(headers, rows) {
+  function safeCsvCell(v) {
+    var s = v == null ? "" : String(v);
+    if (s && /^[=+\-@\t\r]/.test(s)) return "'" + s;
+    return s;
+  }
+
+  function toCSV(headers, rows, opts) {
+    var formulaSafe = !!(opts && opts.formulaSafe);
     var esc = function (v) {
-      v = v == null ? "" : String(v);
-      return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+      var s = formulaSafe ? safeCsvCell(v) : (v == null ? "" : String(v));
+      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     };
     var lines = [headers.map(esc).join(",")];
     rows.forEach(function (r) { lines.push(r.map(esc).join(",")); });
@@ -675,6 +682,7 @@
     reset: reset,
     refreshModel: refreshModel,
     toCSV: toCSV,
+    safeCsvCell: safeCsvCell,
     download: download,
   };
 

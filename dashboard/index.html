@@ -346,8 +346,37 @@
   <footer>
     Smart Dynamic Pricing — demand curves, price recommendations and simulations are statistical
     estimates computed from your uploaded data. Validate any change with a small live test.
+    <br/>
+    <a href="#privacy" id="privacy-link" style="color:var(--accent);text-decoration:underline">Privacy &amp; Data Retention</a>
   </footer>
 </main>
+
+<div id="privacy-modal" class="px-modal" role="dialog" aria-modal="true" aria-labelledby="privacy-title" style="display:none">
+  <div class="px-modal-box" style="max-width:520px">
+    <button class="px-x" id="privacy-close" type="button" title="Close">&times;</button>
+    <h3 id="privacy-title">Privacy &amp; Data Retention</h3>
+    <p style="font-size:13.5px;line-height:1.6;color:var(--ink)">
+      <b>What is stored:</b> Your uploaded CSV is held in server memory for your browser session only,
+      and cached locally in your browser (IndexedDB) so your work is restored automatically if the free server restarts.<br/><br/>
+      <b>How long:</b> Server data is automatically deleted after 2 hours of inactivity or whenever the server restarts.
+      Nothing is logged or shared across sessions.<br/><br/>
+      <b>How to delete it:</b> Click the <b>Delete my data</b> button in the header at any time to immediately wipe your
+      dataset from both the server and your browser.
+    </p>
+  </div>
+</div>
+
+<div id="access-modal" class="px-modal" role="dialog" aria-modal="true" aria-labelledby="access-title" style="display:none">
+  <div class="px-modal-box" style="max-width:420px">
+    <h3 id="access-title">Enter access code</h3>
+    <p class="sub">This deployment requires an access code to use the API.</p>
+    <input id="access-input" type="password" placeholder="Access code" autocomplete="off"/>
+    <div id="access-err" style="color:var(--bad-fg);font-size:12.5px;margin-top:8px;display:none"></div>
+    <div class="px-modal-actions">
+      <button id="access-submit" type="button">Continue</button>
+    </div>
+  </div>
+</div>
 
 <script src="charts.js"></script>
 <script src="engine.js"></script>
@@ -369,21 +398,66 @@ const fmt = (n, d) => (n == null || isNaN(n) ? "—" :
 const money = (n, d) => (window.PricingData ? window.PricingData.fmtMoney(n, d) : "$" + fmt(n));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/* ---------- API access with readable errors + 404 auto-restore ---------- */
+/* ---------- access code + API access with readable errors + 404 auto-restore ---------- */
+function getAccessCode() {
+  try { return sessionStorage.getItem("sdp_access_code") || ""; } catch (_) { return ""; }
+}
+function setAccessCode(v) {
+  try {
+    if (v) sessionStorage.setItem("sdp_access_code", v);
+    else sessionStorage.removeItem("sdp_access_code");
+  } catch (_) {}
+}
+let _accessPromise = null;
+function promptAccessCode(msg) {
+  if (_accessPromise) return _accessPromise;
+  _accessPromise = new Promise((resolve) => {
+    const m = $("access-modal");
+    const inp = $("access-input");
+    const err = $("access-err");
+    const btn = $("access-submit");
+    if (!m || !inp || !btn) { resolve(""); return; }
+    m.style.display = "flex";
+    m.classList.add("show");
+    if (err) { err.textContent = msg || ""; err.style.display = msg ? "block" : "none"; }
+    inp.value = "";
+    inp.focus();
+    const submit = () => {
+      const val = inp.value.trim();
+      setAccessCode(val);
+      m.classList.remove("show");
+      m.style.display = "none";
+      _accessPromise = null;
+      resolve(val);
+    };
+    btn.onclick = submit;
+    inp.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  });
+  return _accessPromise;
+}
+
 async function api(path, body, timeoutMs, _retried) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs || 20000);
+  const headers = { "Content-Type": "application/json" };
+  const code = getAccessCode();
+  if (code) headers["X-Access-Code"] = code;
   try {
     const res = await fetch((window.API_BASE || "") + path, {
       method: body ? "POST" : "GET",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: headers,
       body: body ? JSON.stringify(body) : undefined,
       signal: ctrl.signal,
     });
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+    if (res.status === 401 && !_retried) {
+      clearTimeout(timer);
+      await promptAccessCode(data && data.detail ? data.detail : "Access code required.");
+      return api(path, body, timeoutMs, true);
+    }
     if (res.status === 404 && !_retried && window.PricingUI && window.PricingUI.restoreDataset &&
         /^\/api\/(pricing|pipeline|rl-price|dataset)/.test(path)) {
       clearTimeout(timer);
@@ -397,11 +471,14 @@ async function api(path, body, timeoutMs, _retried) {
       }
     }
     if (!res.ok) {
+      const retryAfter = res.headers.get("Retry-After");
       const detail = data && data.detail
         ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
-        : (res.status === 502 || res.status === 503
-          ? "The server is starting up. Wait a few seconds and try again."
-          : "Request failed (" + res.status + " " + (res.statusText || "") + ").");
+        : (res.status === 429
+          ? "Too many requests. Please wait " + (retryAfter || "a moment") + " seconds and try again."
+          : (res.status === 502 || res.status === 503
+            ? "The server is starting up. Wait a few seconds and try again."
+            : "Request failed (" + res.status + " " + (res.statusText || "") + ")."));
       const err = new Error(detail);
       err.status = res.status;
       throw err;
@@ -674,6 +751,14 @@ $("btn-neg").onclick = async function () {
   fillProducts();
   setApiButtonsDisabled(true);
   checkHealth();
+  const pLink = $("privacy-link");
+  const pModal = $("privacy-modal");
+  const pClose = $("privacy-close");
+  if (pLink && pModal) {
+    pLink.onclick = (e) => { e.preventDefault(); pModal.style.display = "flex"; pModal.classList.add("show"); };
+    if (pClose) pClose.onclick = () => { pModal.classList.remove("show"); pModal.style.display = "none"; };
+    pModal.onclick = (e) => { if (e.target === pModal) { pModal.classList.remove("show"); pModal.style.display = "none"; } };
+  }
   document.addEventListener("pricing-api-ready", function () { fillProducts(); });
 })();
 </script>
