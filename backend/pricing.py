@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-MIN_GROUP_ROWS = 20        # enough observations per product to fit its own curve
+MIN_GROUP_ROWS = 30        # enough observations per product to fit its own curve
+MIN_PRICE_CV = 0.05        # require >= 5% price coefficient of variation
 CANDIDATE_STEPS = 400      # price grid resolution (>= 200 required)
 PRICE_GRID_MIN = 0.5       # sweep from 50% ..
 PRICE_GRID_MAX = 1.2       # .. to 120% of the current price
@@ -55,6 +56,10 @@ class DemandModel:
     ci_high: float | None = None
     p_value: float | None = None
     controls: list[dict] = field(default_factory=list)
+    confounded: bool = False
+    confound_corr: float | None = None
+    unadjusted_elasticity: float | None = None
+    unsupported_reason: str | None = None
 
 
 class PricingError(ValueError):
@@ -266,6 +271,57 @@ def _control_values(row: dict, sub: pd.DataFrame, cols: dict,
     return out
 
 
+def _confounding_stats(sub: pd.DataFrame, cols: dict, adjusted_elasticity: float,
+                       X: np.ndarray, y: np.ndarray, names: list[str]) -> tuple[bool, float | None, float | None]:
+    """Detect whether price was raised when demand was already high.
+
+    Returns (confounded, residual_corr, unadjusted_elasticity).
+    """
+    log_p = X[:, names.index("log_price")]
+    # Unadjusted elasticity: log(units) ~ 1 + log(price)
+    try:
+        X_unadj = np.column_stack([np.ones(len(log_p)), log_p])
+        b_unadj = float(np.linalg.lstsq(X_unadj, y, rcond=None)[0][1])
+    except Exception:
+        b_unadj = None
+
+    # Sort by date if available so time trend / rolling residual is ordered
+    dt = _date_series(sub, cols)
+    order = np.argsort(dt.fillna(pd.Timestamp.min).to_numpy()) if dt is not None else np.arange(len(sub))
+    p_ord = log_p[order]
+    y_ord = y[order]
+
+    # Remove month, day-of-week, and linear time trend from both price and demand
+    t_norm = np.linspace(-1.0, 1.0, len(sub))
+    nuisance_cols = [np.ones(len(sub)), t_norm]
+    for i, name in enumerate(names):
+        if name.startswith("dow_") or name.startswith("month_"):
+            nuisance_cols.append(X[order, i])
+    Z = np.column_stack(nuisance_cols)
+    try:
+        p_res = p_ord - Z @ np.linalg.lstsq(Z, p_ord, rcond=None)[0]
+        y_res = y_ord - Z @ np.linalg.lstsq(Z, y_ord, rcond=None)[0]
+        if np.std(p_res) > 1e-9 and np.std(y_res) > 1e-9:
+            corr = float(np.corrcoef(p_res, y_res)[0, 1])
+        else:
+            corr = 0.0
+    except Exception:
+        corr = 0.0
+
+    # Time-detrended elasticity (including linear time trend in X)
+    detrend_diff = 0.0
+    try:
+        X_dt = np.column_stack([X[order], t_norm])
+        b_dt = float(np.linalg.lstsq(X_dt, y_ord, rcond=None)[0][names.index("log_price")])
+        detrend_diff = abs(b_dt - adjusted_elasticity)
+    except Exception:
+        pass
+
+    unadj_diff = abs(b_unadj - adjusted_elasticity) if b_unadj is not None else 0.0
+    confounded = (corr > 0.30) or (unadj_diff > 0.5) or (detrend_diff > 0.5)
+    return confounded, (round(corr, 3) if np.isfinite(corr) else None), (round(b_unadj, 3) if b_unadj is not None else None)
+
+
 def build_demand_model(df: pd.DataFrame, cols: dict, row: dict,
                        group_key: str | None = None,
                        group_val=None,
@@ -273,15 +329,31 @@ def build_demand_model(df: pd.DataFrame, cols: dict, row: dict,
     """Fit the log-log demand model for one product (or a category pool)."""
     sub = _subset(df, cols, group_key, group_val)
     if len(sub) < MIN_GROUP_ROWS:
-        return DemandModel("unsupported", 0.0, 0.0, 0.0, len(sub), 0.0)
+        return DemandModel(
+            "unsupported", 0.0, 0.0, 0.0, len(sub), 0.0,
+            unsupported_reason=f"Only {len(sub)} observations; at least {MIN_GROUP_ROWS} are required to fit a demand curve.",
+        )
+
+    prices_num = _num(sub[cols["price"]]).dropna()
+    p_mean = float(prices_num.mean()) if len(prices_num) else 0.0
+    p_std = float(prices_num.std(ddof=1)) if len(prices_num) > 1 else 0.0
+    cv = (p_std / p_mean) if p_mean > 0 else 0.0
+    if cv < MIN_PRICE_CV:
+        return DemandModel(
+            "unsupported", 0.0, 0.0, 0.0, len(sub), 0.0,
+            unsupported_reason="Price barely changed (CV < 5%); the effect of price cannot be learned.",
+        )
 
     design = _design_matrix(sub, cols)
     if design is None:
         return DemandModel("unsupported", 0.0, 0.0, 0.0, len(sub), 0.0)
     X, y, names, controls = design
     n, k = X.shape
-    if n <= k + 2:
-        return DemandModel("unsupported", 0.0, 0.0, 0.0, n, 0.0)
+    if n <= k + 2 or n < MIN_GROUP_ROWS:
+        return DemandModel(
+            "unsupported", 0.0, 0.0, 0.0, n, 0.0,
+            unsupported_reason=f"Only {n} usable observations; at least {MIN_GROUP_ROWS} are required.",
+        )
 
     beta, *_ = np.linalg.lstsq(X, y, rcond=None)
     yhat = X @ beta
@@ -306,7 +378,12 @@ def build_demand_model(df: pd.DataFrame, cols: dict, row: dict,
         pass
 
     if elasticity >= MAX_ELASTICITY:
-        return DemandModel("unsupported", 0.0, 0.0, 0.0, n, 0.0)
+        return DemandModel(
+            "unsupported", 0.0, 0.0, 0.0, n, 0.0,
+            unsupported_reason="Estimated elasticity is positive or near zero; higher prices did not reduce demand.",
+        )
+
+    confounded, confound_corr, unadj_e = _confounding_stats(sub, cols, elasticity, X, y, names)
 
     control_names = [n for n in names if n not in ("intercept", "log_price")]
     control_values = _control_values(row, sub, cols, control_names)
@@ -329,6 +406,8 @@ def build_demand_model(df: pd.DataFrame, cols: dict, row: dict,
         kind=kind, elasticity=elasticity, intercept=intercept, r2=r2, n_obs=n,
         ceiling=ceiling, se=se, ci_low=ci_low, ci_high=ci_high,
         p_value=p_value, controls=control_report,
+        confounded=confounded, confound_corr=confound_corr,
+        unadjusted_elasticity=unadj_e,
     )
 
 
@@ -347,18 +426,28 @@ def demand_at(model: DemandModel, price: float) -> float:
 def reliability(model: DemandModel) -> dict:
     """Reliability label from the fitted curve — never a marketing score.
 
-    Low    : R² < 0.10, or the 95% CI of the elasticity includes 0, or n < 30.
-    High   : R² >= 0.30 AND n >= 150 AND the CI excludes 0 AND
-             elasticity is inside [-3, -0.3].
+    Low    : R² < 0.10, or 95% CI includes 0, or n < 60, or CI half-width > 0.6,
+             or confounded (price raised when demand was already high).
+    High   : R² >= 0.30 AND n >= 150 AND CI excludes 0 AND half-width <= 0.35
+             AND not confounded AND elasticity is inside [-3, -0.3].
     Medium : everything else.
     """
     reasons = []
     ci_includes_zero = True
+    half_width = None
     if model.ci_low is not None and model.ci_high is not None:
         ci_includes_zero = model.ci_low <= 0.0 <= model.ci_high
+        half_width = (model.ci_high - model.ci_low) / 2.0
+    elif model.se is not None:
+        half_width = Z95 * model.se
 
     reasons.append(f"Elasticity {model.elasticity:.2f} fitted on {model.n_obs} rows.")
-    if model.se is not None and model.ci_low is not None:
+    range_text = f"elasticity {model.elasticity:.1f}"
+    if model.ci_low is not None and model.ci_high is not None:
+        range_text = (
+            f"elasticity {model.elasticity:.1f}, "
+            f"likely between {model.ci_low:.1f} and {model.ci_high:.1f}"
+        )
         reasons.append(
             f"95% CI {model.ci_low:.2f} to {model.ci_high:.2f}"
             + (f", p = {model.p_value:.3f}" if model.p_value is not None else "")
@@ -366,9 +455,24 @@ def reliability(model: DemandModel) -> dict:
         )
     reasons.append(f"R² {model.r2:.2f} on the log-log curve.")
 
-    low = model.r2 < 0.10 or ci_includes_zero or model.n_obs < 30
-    high = (model.r2 >= 0.30 and model.n_obs >= 150 and not ci_includes_zero
-            and -3.0 <= model.elasticity <= -0.3)
+    wide_ci = half_width is None or half_width > 0.6
+    narrow_ci = half_width is not None and half_width <= 0.35
+
+    low = (
+        model.r2 < 0.10
+        or ci_includes_zero
+        or model.n_obs < 60
+        or wide_ci
+        or model.confounded
+    )
+    high = (
+        not model.confounded
+        and model.r2 >= 0.30
+        and model.n_obs >= 150
+        and not ci_includes_zero
+        and narrow_ci
+        and -3.0 <= model.elasticity <= -0.3
+    )
 
     if low:
         why = []
@@ -376,27 +480,44 @@ def reliability(model: DemandModel) -> dict:
             why.append(f"R² {model.r2:.2f} is below 0.10")
         if ci_includes_zero:
             why.append("the 95% CI of the elasticity includes zero")
-        if model.n_obs < 30:
-            why.append(f"only {model.n_obs} observations")
+        if model.n_obs < 60:
+            why.append(f"only {model.n_obs} observations (< 60)")
+        if wide_ci:
+            why.append("wide uncertainty on the elasticity estimate")
+        if model.confounded:
+            why.append("prices appear to have been raised when demand was already high")
         reasons.append("Low confidence: " + "; ".join(why) + ".")
         level = "Low"
+        meaning = "Low reliability: high uncertainty or confounding — run a small price test before acting."
     elif high:
-        reasons.append("High confidence: good fit, enough history, significant "
-                       "elasticity in a plausible range.")
+        reasons.append("High confidence: good fit, enough history, narrow uncertainty, "
+                       "and elasticity in a plausible range.")
         level = "High"
+        meaning = "High reliability: enough history and narrow uncertainty to act on, though a small live test is still wise."
     else:
         missing = []
         if model.r2 < 0.30:
             missing.append(f"R² {model.r2:.2f} < 0.30")
         if model.n_obs < 150:
             missing.append(f"{model.n_obs} rows < 150")
+        if not narrow_ci and half_width is not None:
+            missing.append(f"95% CI half-width {half_width:.2f} > 0.35")
         if not (-3.0 <= model.elasticity <= -0.3):
             missing.append(f"elasticity {model.elasticity:.2f} outside [-3, -0.3]")
         if missing:
             reasons.append("Medium confidence: " + "; ".join(missing) + ".")
         level = "Medium"
+        meaning = "Medium reliability: directional signal is usable, but validate with a small test before a full rollout."
 
-    return {"level": level, "score": None, "max": None, "reasons": reasons}
+    return {
+        "level": level,
+        "score": None,
+        "max": None,
+        "reasons": reasons,
+        "range_text": range_text,
+        "meaning": meaning,
+        "confounded": bool(model.confounded),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -447,14 +568,20 @@ def recommend(df: pd.DataFrame, cols: dict, row: dict,
         )
 
     model = _fit_with_fallback(df, cols, row)
-    if model.kind == "unsupported":
+    if model.kind == "unsupported" or model.n_obs < MIN_GROUP_ROWS:
         return _unsupported(
-            "Not enough price/sales variation was found in this dataset to fit "
-            "a pricing curve. The data is suitable for prediction but "
-            "insufficient for reliable dynamic-price optimisation."
+            model.unsupported_reason
+            or "Not enough price/sales variation was found in this dataset to fit "
+               "a pricing curve. The data is suitable for prediction but "
+               "insufficient for reliable dynamic-price optimisation."
         )
 
     warnings: list[str] = []
+    if model.confounded:
+        warnings.append(
+            "Prices appear to have been raised when demand was already high, "
+            "so this estimate may be wrong. Run a price test before acting."
+        )
     objective = (objective or "profit").lower()
     has_cost = bool(cur_cost and cur_cost > 0)
     if objective == "profit" and not has_cost:

@@ -326,10 +326,12 @@
       '<div class="meta">' + (up ? "▲" : down ? "▼" : "—") + " " + pct(opt.change_pct) +
       " vs " + money(cur.price) + " today · objective: " + esc(opt.objective) + "</div></div>" +
       '<div class="side">' + reliabilityPill(res.reliability.level) +
-      "<br/>elasticity " + n(dm.elasticity, 2) +
-      (dm.elasticity_ci95 ? " (95% CI " + n(dm.elasticity_ci95[0], 2) + " to " +
-        n(dm.elasticity_ci95[1], 2) + ")" : "") +
-      "<br/>R² " + n(dm.r2, 2) + " · " + n(dm.n_obs) + " rows</div></div>";
+      "<br/>" + (res.reliability.range_text ? esc(res.reliability.range_text) : ("elasticity " + n(dm.elasticity, 1) +
+      (dm.elasticity_ci95 ? ", likely between " + n(dm.elasticity_ci95[0], 1) + " and " +
+        n(dm.elasticity_ci95[1], 1) : ""))) +
+      "<br/>R² " + n(dm.r2, 2) + " · " + n(dm.n_obs) + " rows" +
+      (res.reliability.meaning ? '<br/><span style="font-size:11.5px;color:var(--muted)">' + esc(res.reliability.meaning) + "</span>" : "") +
+      "</div></div>";
 
     var kpis = '<div class="pp-kpis">' +
       kpi("Units/day", n(opt.estimated_demand, 1), "today " + n(cur.estimated_demand, 1)) +
