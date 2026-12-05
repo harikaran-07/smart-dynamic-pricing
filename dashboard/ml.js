@@ -184,7 +184,7 @@
       '<div class="ml-avp"><h4>Hold-out actual vs predicted</h4>' +
       '<div class="ml-chartbox"><canvas id="ml-up-avp"></canvas></div></div>' +
       '<div class="ml-tbl"><h4>Per-row predictions (first ' + tr.predictions_table.length + " of test set, sampled)</h4>" + predictionsTable(tr) + "</div>" +
-      '<div class="ml-tbl" id="ml-up-portfolio-wrap"><h4>Portfolio: top products needing price changes</h4>' +
+      '<div class="ml-tbl" id="ml-up-portfolio-wrap"><h4>Price Recommendations: top products needing price changes</h4>' +
       '<div class="ml-empty">Loading recommendations\u2026</div></div>';
     rootEl.innerHTML = "";
     rootEl.appendChild(host);
@@ -206,12 +206,12 @@
     }).then(function (r) { return r.json(); }).then(function (port) {
       if (portWrap) {
         if (!port.items || !port.items.length) {
-          portWrap.innerHTML = "<h4>Portfolio: top products needing price changes</h4>" +
+          portWrap.innerHTML = "<h4>Price Recommendations: top products needing price changes</h4>" +
             '<p class="ml-empty">' + esc(port.note || "No products with a usable fitted curve.") + "</p>";
           return;
         }
         var labels = port.items.map(function (it) { return it.product; });
-        portWrap.innerHTML = "<h4>Portfolio: top products needing price changes</h4>" +
+        portWrap.innerHTML = "<h4>Price Recommendations: top products needing price changes</h4>" +
           '<div class="ml-chartbox"><canvas id="ml-up-portfolio"></canvas></div>' +
           '<table class="ml-table" style="margin-top:10px"><thead><tr><th>Product</th><th>Current</th><th>Recommended</th>' +
           "<th>Change</th><th>Est. revenue</th><th>Est. profit</th><th>Reliability</th></tr></thead><tbody>" +
@@ -234,8 +234,8 @@
         });
       }
     }).catch(function () {
-      if (portWrap) portWrap.innerHTML = "<h4>Portfolio</h4>" +
-        '<p class="ml-empty">Portfolio recommendations unavailable (backend offline).</p>';
+      if (portWrap) portWrap.innerHTML = "<h4>Price Recommendations</h4>" +
+        '<p class="ml-empty">Price recommendations unavailable (backend offline).</p>';
     });
   }
 

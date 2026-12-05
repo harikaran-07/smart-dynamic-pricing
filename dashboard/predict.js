@@ -620,7 +620,7 @@
     if (!P) P = root.PricingData;
     if (!P || !P.active()) {
       host.innerHTML = '<div class="pp-card"><div class="pp-empty">Upload a dataset on the Upload ' +
-        "&amp; Analytics page to see portfolio recommendations.</div></div>";
+        "&amp; Analytics page to see price recommendations.</div></div>";
       return;
     }
     if (state.error) {
@@ -631,7 +631,7 @@
       return;
     }
     if (!state.portfolio) {
-      host.innerHTML = '<div class="pp-card"><div class="pp-empty">Calculating portfolio ' +
+      host.innerHTML = '<div class="pp-card"><div class="pp-empty">Calculating price ' +
         "recommendations…</div></div>";
       return;
     }
@@ -646,7 +646,7 @@
       '<div class="pp-kpis">' +
       kpi("Products", n(items.length), "with a usable demand curve") +
       kpi("Price increases", n(raised), "of " + n(items.length) + " recommendations") +
-      (total ? kpi("Daily profit impact", money(total, 0), "sum of the portfolio at the recommended prices") : "") +
+      (total ? kpi("Daily profit impact", money(total, 0), "sum of all products at the recommended prices") : "") +
       "</div></div>" + portfolioTable(items) + "</div>";
   }
 
